@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Force CLI protocol output to stdout even when the integration fixture runs inside Actions.
+unset GITHUB_OUTPUT GITHUB_STEP_SUMMARY
 export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
 b=./build/ethiel
 w=$(mktemp -d)
