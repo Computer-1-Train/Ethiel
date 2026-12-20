@@ -1,5 +1,8 @@
 #include "data.hpp"
 #include <queue>
+#include <numeric>
+#include <iomanip>
+#include <sstream>
 #include <tuple>
 
 namespace eth {
@@ -153,13 +156,22 @@ static Sample read_sample(std::istream& i,U n) {
     for(U& id:s.tokens) id=get(i);
     read_bytes(i,s.mask.data(),n); return s;
 }
+namespace {
+struct DatasetWriter {
+    std::ostream& out; uint64_t count=0,hash;
+    DatasetWriter(std::ostream& o,const Tokenizer& tok,Phase phase,U context):out(o),hash(mix(mix(hash_start,U(phase)),context)) {
+        out.write("ETHDATA1",8); put(out,U(phase)); put(out,context); put(out,tok.identity(),8);
+    }
+    void add(const Sample& s) { write_sample(out,s); ++count; hash=hash_sample(hash,s); }
+    void finish() const { check(count>0,"no dataset records"); put(out,0); put(out,count,8); put(out,hash,8); }
+};
+}
 void prepare(const std::string& source,const std::string& out,const Tokenizer& tok,Phase p,U context) {
     check(context>=2 && context<=100000,"invalid dataset context (2..100000)");
     auto i=input(source);
     atomic_output(out,[&](auto& o){
-        o.write("ETHDATA1",8); put(o,U(p)); put(o,context); put(o,tok.identity(),8);
-        uint64_t count=0,h=mix(mix(hash_start,U(p)),context),line_no=0;
-        auto emit=[&](const Sample& s){ write_sample(o,s); ++count; h=hash_sample(h,s); };
+        DatasetWriter writer(o,tok,p,context);
+        uint64_t line_no=0;
         std::string line;
         while(std::getline(i,line)) {
             ++line_no; strip_cr(line); if(line.empty()) continue;
@@ -170,15 +182,15 @@ void prepare(const std::string& source,const std::string& out,const Tokenizer& t
                     for(size_t start=0;start+1<ids.size();) {
                         size_t stop=start+std::min<size_t>(ids.size()-start,context+1);
                         Sample s{Tokens(ids.begin()+start,ids.begin()+stop),std::vector<uint8_t>(stop-start,1)};
-                        s.mask[0]=0; emit(s); start=stop-1;
+                        s.mask[0]=0; writer.add(s); start=stop-1;
                     }
                 } else {
                     Sample s=conversation(tok,parse_turns(line),false);
-                    check(s.tokens.size()<=size_t(context)+1,"conversation exceeds context; curate or split it before preparation"); emit(s);
+                    check(s.tokens.size()<=size_t(context)+1,"conversation exceeds context; curate or split it before preparation"); writer.add(s);
                 }
             } catch(const std::runtime_error& e) { throw std::runtime_error(source+":"+std::to_string(line_no)+": "+e.what()); }
         }
-        check(!i.bad() && count,"missing or unreadable dataset text"); put(o,0); put(o,count,8); put(o,h,8);
+        check(!i.bad() && writer.count,"missing or unreadable dataset text"); writer.finish();
     });
 }
 static Phase read_phase(std::istream& i) {
@@ -202,5 +214,123 @@ Dataset::Dataset(const std::string& path,const Tokenizer& tok):stream(input(path
 Sample Dataset::at(size_t n) {
     const auto& r=records.at(n); stream.seekg(r.offset);
     check(get(stream)==r.length,"dataset changed after indexing"); return read_sample(stream,r.length);
+}
+
+namespace {
+void check_shard_count(U count) { check(count>=2 && count<=20,"expected 2..20 training shards"); }
+std::string shard_file(U index) {
+    std::ostringstream s; s<<"train-"<<std::setfill('0')<<std::setw(2)<<index<<".ethdata"; return s.str();
+}
+struct Shard {
+    std::vector<size_t> records;
+    size_t quota=0;
+    uint64_t targets=0;
+};
+std::vector<Shard> balance(const Dataset& data,U count) {
+    std::vector<Shard> shards(count);
+    for(U i=0;i<count;++i) shards[i].quota=data.size()/count+(i<data.size()%count);
+    std::vector<size_t> order(data.size()); std::iota(order.begin(),order.end(),size_t(0));
+    std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){return data.target_count(a)>data.target_count(b);});
+    // Assign the largest records first, without exceeding floor/ceil row quotas.
+    for(size_t record:order) {
+        auto best=shards.end();
+        for(auto it=shards.begin();it!=shards.end();++it) if(it->records.size()<it->quota &&
+            (best==shards.end() || it->targets<best->targets)) best=it;
+        best->records.push_back(record); best->targets+=data.target_count(record);
+    }
+    // A bounded, deterministic swap pass improves token balance without cutting records
+    // or changing the number of rows in any file. Exact balance isn't always feasible.
+    for(int pass=0;pass<128;++pass) {
+        auto [lo,hi]=std::minmax_element(shards.begin(),shards.end(),[](const Shard& a,const Shard& b){return a.targets<b.targets;});
+        uint64_t gap=hi->targets-lo->targets;
+        if(gap<=1) break;
+        std::map<U,size_t> lengths;
+        for(size_t i=0;i<hi->records.size();++i) lengths.try_emplace(data.target_count(hi->records[i]),i);
+        size_t a=0,b=0; uint64_t best_gap=gap; U improvement=0;
+        for(size_t i=0;i<lo->records.size();++i) {
+            U l=data.target_count(lo->records[i]);
+            uint64_t desired=l+gap/2;
+            auto it=desired>UINT32_MAX?lengths.end():lengths.lower_bound(U(desired));
+            auto consider=[&](auto candidate){
+                if(candidate==lengths.end() || candidate->first<=l) return;
+                U d=candidate->first-l;
+                uint64_t after=2ULL*d>gap?2ULL*d-gap:gap-2ULL*d;
+                if(after<best_gap) { best_gap=after; a=i; b=candidate->second; improvement=d; }
+            };
+            consider(it); if(it!=lengths.begin()) consider(std::prev(it));
+            if(best_gap<=1) break;
+        }
+        if(!improvement) break;
+        std::swap(lo->records[a],hi->records[b]); lo->targets+=improvement; hi->targets-=improvement;
+    }
+    for(auto& s:shards) std::sort(s.records.begin(),s.records.end());
+    return shards;
+}
+}
+void shard_dataset(const std::string& source,const std::string& out,const Tokenizer& tok,U count) {
+    namespace fs=std::filesystem;
+    check_shard_count(count); Dataset data(source,tok);
+    check(data.size()>=count,"not enough prepared training records for nonempty shards");
+    check(!fs::exists(out) && !fs::is_symlink(out),"output directory must not already exist: "+out);
+    const fs::path temporary=out+".tmp";
+    check(fs::create_directory(temporary),"cannot create temporary shard directory");
+    try {
+        const auto shards=balance(data,count);
+        atomic_output((temporary/"train-shards.tsv").string(),[&](auto& map) {
+            map<<"ETHIEL_SHARDS_1\t"<<name(data.phase)<<'\t'<<data.context<<'\t'<<data.identity<<'\t'<<count
+                <<'\t'<<data.size()<<'\t'<<data.supervised<<'\n';
+            for(U i=0;i<count;++i) atomic_output((temporary/shard_file(i)).string(),[&](auto& file) {
+                DatasetWriter writer(file,tok,data.phase,data.context);
+                for(size_t id:shards[i].records) { writer.add(data.at(id)); map<<i<<'\t'<<id<<'\n'; }
+                writer.finish();
+            });
+        });
+        fs::rename(temporary,out);
+    } catch(...) { std::error_code ec; fs::remove_all(temporary,ec); throw; }
+}
+void verify_shards(const std::string& source,const std::string& dir,const Tokenizer& tok,U count,uint64_t max_target_gap,std::ostream& report) {
+    check_shard_count(count); Dataset data(source,tok);
+    const std::filesystem::path folder=dir;
+    U training_files=0;
+    for(const auto& entry:std::filesystem::directory_iterator(folder)) {
+        auto file=entry.path().filename().string();
+        if(file.starts_with("train-") && file.ends_with(".ethdata")) ++training_files;
+    }
+    check(training_files==count,"unexpected number of shard files");
+    auto map=input((folder/"train-shards.tsv").string());
+    uint64_t identity=0, rows=0, targets=0; U context=0,parts=0; std::string version,phase;
+    check(bool(map>>version>>phase>>context>>identity>>parts>>rows>>targets) && version=="ETHIEL_SHARDS_1" && phase==name(data.phase) &&
+          context==data.context && identity==data.identity && parts==count && rows==data.size() && targets==data.supervised,
+          "shard manifest does not match the reference dataset");
+    std::vector<uint8_t> seen(data.size()); std::vector<uint64_t> weights;
+    size_t total_rows=0,min_rows=data.size(),max_rows=0;
+    uint64_t total_targets=0;
+    for(U i=0;i<count;++i) {
+        const auto path=folder/shard_file(i);
+        Dataset part(path.string(),tok);
+        check(part.phase==data.phase && part.context==data.context,"shard phase or context mismatch");
+        size_t previous=0;
+        for(size_t j=0;j<part.size();++j) {
+            size_t record=0; U shard=0;
+            check(bool(map>>shard>>record) && shard==i && record<seen.size() && !seen[record] && (!j || record>previous),
+                  "duplicate, missing, or out-of-order record assignment");
+            auto original=data.at(record), actual=part.at(j);
+            check(actual.tokens==original.tokens && actual.mask==original.mask,"record differs from reference at ordinal "+std::to_string(record));
+            seen[record]=1; previous=record;
+        }
+        min_rows=std::min(min_rows,part.size()); max_rows=std::max(max_rows,part.size()); total_rows+=part.size();
+        total_targets+=part.supervised; weights.push_back(part.supervised);
+        report<<"shard="<<path.filename().string()<<" records="<<part.size()<<" targets="<<part.supervised
+              <<" bytes="<<std::filesystem::file_size(path)<<'\n';
+    }
+    map>>std::ws; end(map);
+    check(total_rows==data.size() && total_targets==data.supervised && std::all_of(seen.begin(),seen.end(),[](uint8_t x){return x==1;}),
+          "shards do not cover the reference exactly once");
+    check(max_rows-min_rows<=1,"row spread exceeds one record");
+    auto [min,max]=std::minmax_element(weights.begin(),weights.end());
+    check(*max-*min<=max_target_gap,"target spread exceeds requested limit: "+std::to_string(*max-*min));
+    report<<"verified shards="<<count<<" records="<<total_rows<<" targets="<<total_targets<<" min_rows="<<min_rows
+          <<" max_rows="<<max_rows<<" min_targets="<<*min<<" max_targets="<<*max<<" target_gap="<<*max-*min
+          <<" missing=0 duplicates=0 changed=0\n";
 }
 }

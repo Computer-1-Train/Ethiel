@@ -36,7 +36,24 @@ batch=1
 warmup=1
 CFG
 export ETHIEL_CONFIG="$w/pretrain.conf" ROUND=1 WINDOW=1
-"${h[@]}" plan | grep -F 'matrix=[0,1]'
+"${h[@]}" plan | grep -F 'matrix={"include":[{"worker":0,"shard":0},{"worker":1,"shard":1}]}'
+if WORKER=0 DATA_SHARD=1 "${h[@]}" worker; then exit 1; fi
+[[ ! -e "$r/pretrain/round-0001/worker-00/state.json" ]]
+fetch=(node scripts/hub/download-input.mjs worker "$w/downloaded")
+mv "$d/pretrain/train-01.ethdata" "$w/train-01.hidden"
+WORKER=0 DATA_SHARD=0 "${fetch[@]}"
+cmp "$d/pretrain/train-00.ethdata" "$w/downloaded/train.ethdata"
+mv "$w/train-01.hidden" "$d/pretrain/train-01.ethdata"
+cp "$d/pretrain/train-00.ethdata" "$w/train-00.ok"
+cp "$d/pretrain/train-01.ethdata" "$d/pretrain/train-00.ethdata"
+if WORKER=0 DATA_SHARD=0 "${h[@]}" worker; then exit 1; fi
+[[ ! -e "$r/pretrain/round-0001/worker-00/state.json" ]]
+mv "$w/train-00.ok" "$d/pretrain/train-00.ethdata"
+for ext in ethckpt ethpart ethdata safetensors; do
+    grep -Fx "*.$ext filter=lfs diff=lfs merge=lfs -text" "$ETHIEL_TEST_HUB/model/$HF_REPO_ID/main/.gitattributes"
+done
+node scripts/hub/verify-input-revision.mjs "$DATA_REVISION" pretrain 2
+cp "$r/pretrain/round-0001/allocation.json" "$w/allocation.first.json"
 # Force a clean one-step interruption to simulate the trainer returning a time-boxed handoff.
 cat > "$w/one-step" <<'SH'
 #!/usr/bin/env bash
@@ -50,17 +67,18 @@ fi
 exec ./build/ethiel "${args[@]}"
 SH
 chmod +x "$w/one-step"
-WORKER=0 ETHIEL_BINARY="$w/one-step" "${h[@]}" worker
-WORKER=1 "${h[@]}" worker
+WORKER=0 DATA_SHARD=0 ETHIEL_BINARY="$w/one-step" "${h[@]}" worker
+WORKER=1 DATA_SHARD=$(( ROUND % WORKERS )) "${h[@]}" worker
 "${h[@]}" finish | grep -Fx 'next_window=2'
 export WINDOW=2
-"${h[@]}" plan | grep -F 'matrix=[0]'
-WORKER=0 "${h[@]}" worker
+"${h[@]}" plan | grep -F 'matrix={"include":[{"worker":0,"shard":0}]}'
+cmp "$w/allocation.first.json" "$r/pretrain/round-0001/allocation.json"
+WORKER=0 DATA_SHARD=$(( (ROUND - 1) % WORKERS )) "${h[@]}" worker
 "${h[@]}" finish | grep -Fx 'next_round=2'
 export ROUND=2 WINDOW=1
-"${h[@]}" plan | grep -F 'matrix=[0,1]'
-WORKER=0 "${h[@]}" worker
-WORKER=1 "${h[@]}" worker
+"${h[@]}" plan | grep -F 'matrix={"include":[{"worker":0,"shard":1},{"worker":1,"shard":0}]}'
+WORKER=0 DATA_SHARD=$(( (ROUND - 1) % WORKERS )) "${h[@]}" worker
+WORKER=1 DATA_SHARD=$(( ROUND % WORKERS )) "${h[@]}" worker
 "${h[@]}" finish | grep -Fx 'next_round=0'
 "${h[@]}" test
 p="$r/pretrain/published"
@@ -81,9 +99,9 @@ batch=1
 warmup=1
 CFG
 export ETHIEL_CONFIG="$w/sft.conf"
-"${h[@]}" plan | grep -F 'matrix=[0,1]'
-WORKER=0 "${h[@]}" worker
-WORKER=1 "${h[@]}" worker
+"${h[@]}" plan | grep -F 'matrix={"include":[{"worker":0,"shard":0},{"worker":1,"shard":1}]}'
+WORKER=0 DATA_SHARD=$(( (ROUND - 1) % WORKERS )) "${h[@]}" worker
+WORKER=1 DATA_SHARD=$(( ROUND % WORKERS )) "${h[@]}" worker
 "${h[@]}" finish | grep -Fx 'next_round=0'
 "${h[@]}" test
 printf 'Matrix workflow integration test passed\n'
@@ -94,8 +112,8 @@ sed -e 's/^steps=24$/steps=1/' -e 's/^warmup=2$/warmup=1/' configs/tiny-pretrain
 for i in {0..19}; do printf 'Training document from source %02d.\n' "$i"; done > "$w/twenty.txt"
 d="$ETHIEL_TEST_HUB/dataset/$HF_INPUT_REPO/$DATA_REVISION"
 ./scripts/stage-matrix-data.sh pretrain "$w/tokenizer.ethtok" "$w/twenty.txt" examples/pretrain-val.txt "$w/test.txt" 64 20 "$d" >/dev/null
-"${h[@]}" plan | grep -Fx 'matrix=[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]'
-for i in {0..19}; do WORKER="$i" "${h[@]}" worker >/dev/null; done
+"${h[@]}" plan | grep -Fx "matrix=$(node -e 'console.log(JSON.stringify({include:Array.from({length:20},(_,worker)=>({worker,shard:worker}))}))')"
+for i in {0..19}; do WORKER="$i" DATA_SHARD="$i" "${h[@]}" worker >/dev/null; done
 "${h[@]}" finish | grep -Fx 'next_round=0'
 p="$ETHIEL_TEST_HUB/model/$HF_REPO_ID/main/runs/$SERIES/pretrain/published"
 shards=("$p"/model-*-of-00020.safetensors)

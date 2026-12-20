@@ -86,13 +86,13 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
   train:
+    name: Worker ${{ matrix.worker }} on data shard ${{ matrix.shard }}
     needs: plan
     if: needs.plan.outputs.has_work == 'true'
     strategy:
       fail-fast: false
       max-parallel: 20
-      matrix:
-        worker: ${{ fromJSON(needs.plan.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
@@ -113,6 +113,7 @@ jobs:
         run: node scripts/hub/orchestrate.mjs worker
         env:
           WORKER: ${{ matrix.worker }}
+          DATA_SHARD: ${{ matrix.shard }}
           TRAIN_SECONDS: '17100'
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
 

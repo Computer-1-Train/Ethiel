@@ -63,7 +63,7 @@ export class Hub {
     const file=".gitattributes";
     const blob=await this.blob(file);
     const old=blob ? await blob.text() : "";
-    const lines=["*.ethckpt", "*.ethpart", "*.ethdata", "*.safetensors"].map(glob=>` filter=lfs diff=lfs merge=lfs -text`);
+    const lines=["*.ethckpt", "*.ethpart", "*.ethdata", "*.safetensors"].map(glob=>`${glob} filter=lfs diff=lfs merge=lfs -text`);
     const existing=new Set(old.split(/\r?\n/));
     const missing=lines.filter(line=>!existing.has(line));
     if(missing.length) await this.publish("Track Ethiel binary artifacts with LFS",[[file,new Blob([old.trimEnd()+"\n"+missing.join("\n")+"\n"])]]);

@@ -51,3 +51,19 @@ if "$b" inspect "${t[@]}" --checkpoint "$d/broken"; then exit 1; fi
 if "$b" prepare "${t[@]}" --input examples/sft.tsv --phase sft --out "$d/invalid" --context 2; then exit 1; fi
 [[ ! -e "$d/invalid" && ! -e "$d/invalid.tmp" ]]
 echo 'pipeline smoke test passed'
+
+"$b" shard-data "${t[@]}" --data "$d/pretrain.ethdata" --out "$d/shards" --count 2
+shard_check=(verify-shards "${t[@]}" --data "$d/pretrain.ethdata" --dir "$d/shards" --count 2)
+"$b" "${shard_check[@]}" | grep -F 'missing=0 duplicates=0 changed=0'
+cp "$d/shards/train-shards.tsv" "$d/map-ok"
+awk 'NR==2 {first=$0} NR==3 {$0=first} {print}' "$d/map-ok" > "$d/shards/train-shards.tsv"
+if "$b" "${shard_check[@]}"; then exit 1; fi
+cp "$d/map-ok" "$d/shards/train-shards.tsv"
+cp "$d/shards/train-00.ethdata" "$d/shards/train-99.ethdata"
+if "$b" "${shard_check[@]}"; then exit 1; fi
+rm "$d/shards/train-99.ethdata"
+mv "$d/shards/train-00.ethdata" "$d/swap.ethdata"
+mv "$d/shards/train-01.ethdata" "$d/shards/train-00.ethdata"
+mv "$d/swap.ethdata" "$d/shards/train-01.ethdata"
+if "$b" "${shard_check[@]}"; then exit 1; fi
+echo 'training shard verification tests passed'

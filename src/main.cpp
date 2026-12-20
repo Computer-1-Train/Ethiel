@@ -21,6 +21,8 @@ Usage: ethiel COMMAND [--key value ...]
   export --tokenizer FILE --checkpoint FILE --out FILE [.safetensors or .safetensors.index.json] [--shard-mib N | --shard-count N]
   inspect --tokenizer FILE --checkpoint FILE
   dataset-info --tokenizer FILE --data FILE
+  shard-data --tokenizer FILE --data FILE --out DIRECTORY [--count 20]
+  verify-shards --tokenizer FILE --data FILE --dir DIRECTORY [--count 20] [--max-target-gap N]
   init --tokenizer FILE --config FILE --out FILE
   partition-info --tokenizer FILE --checkpoint FILE
   assemble --tokenizer FILE --base FILE --manifest FILE --phase PHASE --parts N --round N --step N --out FILE
@@ -215,7 +217,7 @@ int main(int argc,char** argv) {
         if(argc<2 || std::string(argv[1])=="--help") { usage(); return 0; }
         std::string cmd=argv[1];
         check(cmd=="tokenizer" || cmd=="prepare" || cmd=="pretrain" || cmd=="finetune" || cmd=="resume" ||
-              cmd=="init" || cmd=="assemble" || cmd=="partition-info" || cmd=="dataset-info" || cmd=="eval" || cmd=="export" || cmd=="inspect" || cmd=="generate" || cmd=="chat","unknown command: "+cmd);
+              cmd=="init" || cmd=="assemble" || cmd=="partition-info" || cmd=="shard-data" || cmd=="verify-shards" || cmd=="dataset-info" || cmd=="eval" || cmd=="export" || cmd=="inspect" || cmd=="generate" || cmd=="chat","unknown command: "+cmd);
         auto f=cli(argc,argv); U threads=number(take(f,"threads","0"));
 #ifdef _OPENMP
         if(threads) { check(threads<=1024,"too many CPU threads"); omp_set_dynamic(0); omp_set_num_threads(threads); }
@@ -248,9 +250,17 @@ int main(int argc,char** argv) {
             auto phase=phase_of(required(f,"phase")); U parts=number(required(f,"parts")),round=number(required(f,"round")),step=number(required(f,"step"));
             unused(f); distinct(out,manifest); distinct(out,tok_path); distinct(out,path);
             auto base=load_checkpoint(path,tok); assemble_partitions(manifest,out,base,tok,phase,parts,round,step);
+        } else if(cmd=="shard-data" || cmd=="verify-shards") {
+            auto source=required(f,"data"); U count=number(take(f,"count","20"));
+            if(cmd=="shard-data") {
+                auto dir=required(f,"out"); unused(f); shard_dataset(source,dir,tok,count);
+            } else {
+                auto dir=required(f,"dir"), limit=take(f,"max_target_gap"); unused(f);
+                verify_shards(source,dir,tok,count,limit.empty()?UINT64_MAX:number(limit),std::cout);
+            }
         } else if(cmd=="dataset-info") {
             auto path=required(f,"data"); unused(f); Dataset data(path,tok);
-            std::cout<<"phase="<<name(data.phase)<<" records="<<data.size()<<" targets="<<data.supervised<<" identity="<<data.identity<<'\n';
+            std::cout<<"phase="<<name(data.phase)<<" records="<<data.size()<<" targets="<<data.supervised<<" context="<<data.context<<" identity="<<data.identity<<'\n';
         } else if(cmd=="pretrain" || cmd=="finetune" || cmd=="resume") train(cmd,f,tok,tok_path);
         else if(cmd=="generate" || cmd=="chat") inference(cmd,f,tok);
         else {

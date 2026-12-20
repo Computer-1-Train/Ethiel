@@ -35,5 +35,7 @@ public:
     U target_count(size_t n) const { return records.at(n).targets; }
     Sample at(size_t);
 };
+void shard_dataset(const std::string& source,const std::string& out,const Tokenizer&,U count);
+void verify_shards(const std::string& source,const std::string& dir,const Tokenizer&,U count,uint64_t max_target_gap,std::ostream&);
 void prepare(const std::string& source,const std::string& out,const Tokenizer&,Phase,U context);
 }

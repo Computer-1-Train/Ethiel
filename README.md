@@ -115,7 +115,7 @@ Public standard Linux runner availability, quotas, concurrency, and hardware are
 
 1. Create a Hugging Face **dataset** repository for prepared inputs, and a separate **model** repository for run state and outputs. Private repositories are recommended when the data or intermediate states should not be public. Confirm redistribution rights and provide attribution for the input data.
 2. In **GitHub → Settings → Secrets and variables → Actions**, add repository variables `HF_INPUT_REPO` (for example, `owner/data`) and `HF_REPO_ID` (for example, `Nexuss0781/ethiel`). `HF_STATE_REPO` is accepted as a fallback for `HF_REPO_ID`. Optionally set `HF_STATE_BRANCH` (default `main`; the branch must exist). Add the `HF_TOKEN` **repository secret** with read access to the input dataset and write access to the model repository. For local input uploads, use a token with dataset write permission. Do not add these tokens to the repository or workflow inputs.
-3. Stage the disjoint splits using the same tokenizer for both phases. Fit that tokenizer using only pretraining's training text, not on validation or test. Use at least 20 training records per phase for a full matrix. Split by source document/conversation before preparation; if upstream records are fragments of the same source, curate the splits to prevent leakage. `stage-matrix-data.sh` assigns whole training records round-robin before it makes windows.
+3. Stage the disjoint splits using the same tokenizer for both phases. Fit that tokenizer using only pretraining's training text, not on validation or test. Use at least 20 training records per phase for a full matrix. Split by source document/conversation before preparation; if upstream records are fragments of the same source, curate the splits to prevent leakage. `stage-matrix-data.sh` prepares the training split first, then assigns whole prepared records to balance record counts and supervised tokens. All windows stay inside the training split; validation and test are prepared separately.
 
 ```bash
 make -j4
@@ -142,3 +142,49 @@ After the workflow is on the default branch, run **Actions → Matrix training �
 - To fine-tune, dispatch **Matrix training** again with `phase=sft`, `round=1`, `window=1`, and the same `series` after pretraining is published. SFT uses the canonical checkpoint behind the published pretraining model and assistant-only supervision; later SFT rounds start from the previous SFT checkpoint. For held-out evaluation, separately dispatch **Test published model** with the same phase and dataset revision used for that phase. It evaluates the published indexed model and records NLL and perplexity in the Actions summary.
 
 The local protocol test (`npm ci --ignore-scripts --prefix scripts/hub && bash tests/actions.sh`) simulates Hub storage without credentials. It checks timed checkpointing, selective resume, multiple rounds, indexed model equivalence, missing shard rejection, SFT, and held-out testing. A real Actions run additionally requires the Hub repositories and credentials above.
+
+### Balanced WikiText-2 input for the 20-job matrix
+
+```bash
+make -j2
+scripts/prepare-wikitext2-matrix.sh run/wikitext2-matrix
+```
+
+This downloads the same pinned WikiText-2 mirror as the baseline, inventories each official split, fits the tokenizer on the training split, and prepares 256-position training windows. It writes `source-stats.tsv` (raw bytes, physical rows, nonblank rows and whitespace-delimited words) and the upload-ready `dataset/` directory. A raw source row is not a model record: long rows become multiple windows. The script keeps the mirror's whitespace-only rows to match the earlier WikiText-2 baseline.
+
+The C++ `shard-data` command balances **whole prepared records**: it sets per-shard row quotas, assigns longer records first to the shard with the fewest supervised targets, and refines the allocation with swaps. `verify-shards` reopens the reference and every output file, then checks every token and loss mask against its source ordinal. It rejects extra files, changed records, missing/duplicated assignments, row spread above one, or a token spread above the optional `--max-target-gap`. Token counts are a workload proxy, not a guarantee of equal compute or topic mix. Exact token equality is not always achievable for other datasets without splitting records.
+
+On the pinned WikiText-2 inputs, all **41,819** training records and **3,444,588** supervised targets are covered exactly once. Each of the 20 shards has **2,090–2,091 records** and **172,229–172,230 targets**. Validation and test are separate files. To repeat the strict audit:
+
+```bash
+r=run/wikitext2-matrix
+./build/ethiel verify-shards --tokenizer "$r/dataset/tokenizer.ethtok" \
+  --data "$r/reference.ethdata" --dir "$r/dataset/pretrain" --count 20 --max-target-gap 1
+```
+
+Use **Prepare WikiText-2 matrix dataset** in GitHub Actions to prepare, audit, and upload these files. The workflow needs `HF_INPUT_REPO` and an `HF_TOKEN` secret with write access to that dataset repository. It reports the resulting dataset commit SHA in the job summary; use that SHA for **Matrix training → pretrain**, with `workers=20`. This preparation workflow does not start training automatically. For a local upload instead, use `node scripts/hub/upload-input.mjs run/wikitext2-matrix/dataset` after installing its Node dependencies and setting the Hub environment variables outside chat.
+
+### Job-to-shard assignments and the verified downloader
+
+Preparation now seals each phase with `dataset-manifest.json`. It records the tokenizer SHA-256, phase and context, reference coverage audit, and each split file's relative name, byte size, SHA-256, record count, supervised target count, and Ethiel dataset identity. Re-stage older datasets that do not have this manifest; the planner refuses to guess filenames or train on an unsealed revision.
+
+The planner pins both the dataset commit SHA and the manifest SHA-256. Before launching the matrix, it writes `runs/<series>/<phase>/round-NNNN/allocation.json` to the model repository. Each matrix entry explicitly carries a worker ID and a data-shard ID; both are visible in the job name. In round 1, worker `00` receives `train-00.ethdata`, worker `01` receives `train-01.ethdata`, and so on. At the start of a **new round**, the data assignment rotates by one (`shard = (worker + round - 1) mod workers`), while ownership of model tensors stays fixed. An interrupted worker receives the **same shard** on every continuation window in its round. Its recovery marker includes its shard ID, dataset identity and manifest hash.
+
+Workers, consolidation, and held-out testing all use `scripts/hub/download-input.mjs`: workers fetch only their assigned training file; consolidation fetches validation; testing fetches test. Each uses the pinned revision, validates file size and SHA-256, and checks the prepared file's phase, context, record count, target count and identity against the manifest before using it. These checks verify the selected dataset file, not its suitability or training quality. The published model metadata also records the input repository, revision, and manifest hash used in training.
+
+To check exactly the download a worker receives without starting training, set `HF_INPUT_REPO`, `DATA_REVISION`, `PHASE`, and the appropriate `HF_TOKEN` in your shell, then:
+
+```bash
+make -j2
+npm ci --ignore-scripts --prefix scripts/hub
+ROUND=1 WORKER=7 DATA_SHARD=7 node scripts/hub/download-input.mjs worker run/worker-07-input
+node scripts/hub/download-input.mjs validation run/validation-input
+node scripts/hub/download-input.mjs test run/test-input
+```
+
+### Pretraining launch checklist
+
+1. Confirm the model repo write/read smoke test passes and that `HF_INPUT_REPO` points to an **existing dataset repository**, not the model repo. The Actions `HF_TOKEN` needs dataset write permission for preparation and model write permission for checkpoints. Restrict access to those repositories.
+2. Run **Prepare WikiText-2 matrix dataset**. It audits the 20 local partitions, publishes the sealed inputs, and reads **all 20 training shards, the validation split and the test split** back from the exact uploaded commit using the training downloader. Use only the verified dataset SHA from the job summary. The temporary CI artifact can be used for inspection; completed training jobs use the Hub, not CI artifacts, for handoff.
+3. Run **Matrix training** on the code revision that performed the verified preparation. Enter a new series, `phase=pretrain`, `workers=20`, `round=1`, `window=1` and the verified `dataset_revision`. Start with one round if piloting real data; choose the final number of rounds before creating the series because it is part of the immutable plan. Read the planner's assignment summary and check validation after consolidation before assuming the experimental partitioned optimizer is learning well.
+4. Run **Test published model** separately after selecting a completed pretraining run. These are workflow and dataset checks, not a certification of frontier quality or 100k-context training.
