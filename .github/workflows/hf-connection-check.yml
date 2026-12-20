@@ -1,0 +1,72 @@
+name: Hugging Face connection check
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'arena/24f95dd9-ethiel'
+    paths:
+      - '.github/workflows/hf-connection-check.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  verify-upload:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts --prefix scripts/hub
+      - name: Upload hello world and verify the committed file
+        env:
+          HF_REPO_ID: ${{ vars.HF_REPO_ID || vars.HF_STATE_REPO }}
+          HF_STATE_BRANCH: ${{ vars.HF_STATE_BRANCH || 'main' }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          node --input-type=module <<'JS'
+          import { appendFile } from 'node:fs/promises';
+          import { Hub, repoName } from './scripts/hub/transport.mjs';
+
+          const { HF_TOKEN, HF_REPO_ID, HF_STATE_BRANCH, GITHUB_RUN_ID, GITHUB_STEP_SUMMARY } = process.env;
+          const fail = message => { console.error(`::error::${message}`); process.exitCode = 1; };
+          if (!HF_REPO_ID || !HF_TOKEN) {
+            fail('Set the HF_REPO_ID Actions variable and HF_TOKEN Actions secret.');
+          } else {
+            let stage = 'configuration';
+            try {
+              const repo = repoName(HF_REPO_ID);
+              if (!/^\d+$/.test(GITHUB_RUN_ID ?? '') || !/^[\w.-]+$/.test(HF_STATE_BRANCH ?? '')) throw Error();
+              stage = 'token authentication';
+              const auth = await fetch('https://huggingface.co/api/whoami-v2', {
+                headers: { Authorization: `Bearer ${HF_TOKEN}` }, signal: AbortSignal.timeout(20_000),
+                redirect: 'error',
+              });
+              if (!auth.ok) throw Object.assign(new Error(), {status:auth.status});
+              await auth.body?.cancel();
+              stage = 'repository upload';
+              const path = `connectivity/hello-world-${GITHUB_RUN_ID}.txt`;
+              const text = 'hello world\n';
+              const hub = new Hub('model',repo,HF_STATE_BRANCH);
+              const result = await hub.publish('Verify Ethiel GitHub Actions connection',[[path,new Blob([text],{type:'text/plain'})]]);
+              const oid = result?.commit?.oid;
+              if (!/^[0-9a-f]{40}$/.test(oid ?? '')) throw Error();
+              stage = 'read-back at the uploaded commit';
+              const uploaded = await new Hub('model',repo,oid).blob(path);
+              if (!uploaded || await uploaded.text() !== text) throw Error();
+              const url = `https://huggingface.co/${repo}/blob/${oid}/${path}`;
+              const message = `Hugging Face authenticated upload and exact read-back verified: ${url}`;
+              console.log(`::notice title=Hugging Face connection verified::${message}`);
+              await appendFile(GITHUB_STEP_SUMMARY,`### Hugging Face write and read verified\n\n[hello world text](${url})\n\nCommit: \`${oid}\`\n`);
+            } catch (error) {
+              const status = error?.statusCode ?? error?.status ?? error?.response?.status;
+              // Never echo SDK request objects or the Authorization header.
+              fail(`Hugging Face ${stage} failed${Number.isInteger(status) ? ` (HTTP ${status})` : ''}.`);
+            }
+          }
+          JS
