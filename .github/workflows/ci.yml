@@ -1,0 +1,18 @@
+name: C++ CPU pipeline
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        kernel: [serial, openmp, openblas]
+    steps:
+      - uses: actions/checkout@v4
+      - if: matrix.kernel == 'openblas'
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
+      - if: matrix.kernel == 'serial'
+        run: make -j2 test OPENMP=0
+      - if: matrix.kernel == 'openmp'
+        run: make -j2 test
+      - if: matrix.kernel == 'openblas'
+        run: make -j2 test BLAS=1
