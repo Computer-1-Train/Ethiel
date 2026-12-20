@@ -6,7 +6,10 @@ export const WIKITEXT_INPUT = Object.freeze({type:'model',repo:'Nexuss0781/ethie
 
 export function inputLocation(env=process.env) {
   const override=env.HF_INPUT_REPO?.trim();
-  return override?{type:'dataset',repo:repoName(override),prefix:''}:WIKITEXT_INPUT;
+  const name=env.ETHIEL_DATASET || 'wikitext-2';
+  if(!['wikitext-2','wikitext-103-v1'].includes(name)) throw new Error('Unsupported built-in dataset');
+  if(override) return {type:'dataset',repo:repoName(override),prefix:''};
+  return name==='wikitext-2'?WIKITEXT_INPUT:{...WIKITEXT_INPUT,prefix:`inputs/${name}`};
 }
 
 export function openInputStore(revision='main',env=process.env) {

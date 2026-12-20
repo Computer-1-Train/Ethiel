@@ -26,7 +26,8 @@ try {
       if(paths.includes(file)) files.push([`${phase}/${file}`,join(folder,file)]);
   }
   check(files.length>1,'Missing prepared phase');
-  if(entries.has('WIKITEXT2-SOURCE.md')) files.push(['WIKITEXT2-SOURCE.md',join(dir,'WIKITEXT2-SOURCE.md')]);
+  for(const file of ['WIKITEXT2-SOURCE.md','WIKITEXT103-SOURCE.md'])
+    if(entries.has(file)) files.push([file,join(dir,file)]);
   await hub.ensureTracking();
   const result=await hub.publish('Upload verified Ethiel datasets and manifests',files);
   console.log(result?.commit?.oid ?? result?.commit?.id ?? JSON.stringify(result ?? {}));
