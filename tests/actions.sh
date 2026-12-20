@@ -166,3 +166,27 @@ next="$repo_dir/main/checkpoints/$SERIES/pretrain"
 cmp "$canonical/checkpoint.ethckpt" "$next/initial.ethckpt"
 grep -F '"startOffset":8' "$next/plan.json"
 printf 'Production checkpoint and data cursor continuity passed\n'
+# Source mode: the fixture repository holds Parquet; only range metadata is published.
+export ETHIEL_INPUT_MODE=source MODEL_CHANNEL=experiment SERIES=source-fixture ROUNDS=1 ROUND=1 WINDOW=1 WORKERS=2
+export DATA_REVISION=3123456789012345678901234567890123456789
+node tests/source-ranges.mjs "$w" "$w/tokenizer.ethtok"
+node scripts/hub/plan-source-ranges.mjs publish "$w/ranges.json"
+source_main="$repo_dir/main/inputs/source-ranges"
+[[ $(find "$source_main" -type f | wc -l) -eq 1 ]]
+test -f "$source_main/pretrain/dataset-manifest.json"
+mkdir -p "$repo_dir/$DATA_REVISION/inputs"
+cp -r "$source_main" "$repo_dir/$DATA_REVISION/inputs/"
+"${h[@]}" plan | grep -F 'matrix={"include":[{"worker":0,"shard":0},{"worker":1,"shard":1}]}'
+WORKER=0 DATA_SHARD=0 node scripts/hub/download-input.mjs worker "$w/source-a" > "$w/source-entry.json"
+WORKER=0 DATA_SHARD=0 node scripts/hub/download-input.mjs worker "$w/source-b" > /dev/null
+cmp "$w/source-a/train.ethdata" "$w/source-b/train.ethdata"
+WORKER=0 DATA_SHARD=0 ETHIEL_BINARY="$w/one-step" "${h[@]}" worker
+WORKER=1 DATA_SHARD=1 "${h[@]}" worker
+"${h[@]}" finish | grep -Fx 'next_window=2'
+export WINDOW=2
+"${h[@]}" plan | grep -F 'matrix={"include":[{"worker":0,"shard":0}]}'
+WORKER=0 DATA_SHARD=0 "${h[@]}" worker | grep -F 'starting_step=1'
+"${h[@]}" finish | grep -Fx 'next_round=0'
+"${h[@]}" test
+[[ $(find "$source_main" -type f | wc -l) -eq 1 ]]
+printf 'Source-range worker, resume, and separate evaluation passed with metadata-only publication\n'

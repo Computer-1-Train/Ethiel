@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { Hub, requireThat as check, repoName } from './transport.mjs';
 import { openInputStore, WIKITEXT_INPUT } from "./input-store.mjs";
 import { allocationFor, fileFacts, hexHash, verifyLocalFile } from "./dataset-metadata.mjs";
+import {rangeKey, rangeSchema} from './source-ranges.mjs';
 import { readManifest, downloadInput, downloadTokenizer } from "./download-input.mjs";
 
 const env=process.env;
@@ -70,9 +71,14 @@ async function roundBase(r) {
 }
 function roundAllocation(p,r,m) {
   check(m.training.length===p.workers,"Worker count must equal the number of files in the dataset manifest");
+  const direct=m.schema===rangeSchema;
   return {schema:'ethiel.allocation.v1',series,phase,round:r,repository:source,sourceType,sourcePrefix,revision,manifestSha256:p.manifestSha256,
-    assignments:allocationFor(m,production?1:r).map(a=>({worker:a.worker,shard:a.shard,file:m.training[a.shard].file,
-      identity:m.training[a.shard].identity,records:m.training[a.shard].records,targets:m.training[a.shard].targets}))};
+    ...(direct?{parquetSource:m.source}:{}),
+    assignments:allocationFor(m,production?1:r).map(a=>{
+      const e=m.training[a.shard];
+      return {worker:a.worker,shard:a.shard,file:e.file,...(direct?{rangeKey:rangeKey(e),sourceRows:e.sourceRows,ranges:e.ranges}
+        :{identity:e.identity,records:e.records,targets:e.targets})};
+    })};
 }
 async function verifyAllocation(p,r,m,create=false) {
   const path=`${atRound(r)}/allocation.json`, wanted=roundAllocation(p,r,m), current=await hub.json(path);
@@ -84,9 +90,12 @@ async function verifyAllocation(p,r,m,create=false) {
   return wanted.assignments;
 }
 function validateMarker(m,p,r,a) {
+  const datasetMatches=a.rangeKey?m?.rangeKey===a.rangeKey && /^\d+$/.test(m.dataset??'') &&
+    Number.isSafeInteger(m.weight) && Number.isSafeInteger(m.records) && m.records>0 && m.weight>=m.records
+    :m?.weight===a.targets && m?.dataset===a.identity;
   check(m && m.round===r && m.worker===a.worker && m.dataShard===a.shard && m.phase===phase && m.series===series &&
     m.revision===revision && m.manifestSha256===p.manifestSha256 && Number.isInteger(m.step) && m.step>0 && m.step<=p.steps &&
-    m.weight===a.targets && m.dataset===a.identity && m.done===(m.step===p.steps) && (!production || m.recordOffset===recordOffset(p,r)),"Invalid or mismatched worker marker");
+    datasetMatches && m.done===(m.step===p.steps) && (!production || m.recordOffset===recordOffset(p,r)),"Invalid or mismatched worker marker");
   return m;
 }
 function recordOffset(p,r) {
@@ -111,7 +120,8 @@ async function plan() {
   const steps=integer(contents.match(/^\s*steps\s*=\s*(\d+)\s*(?:#.*)?$/m)?.[1],1,1000000,'steps');
   const {manifest,sha256}=await readManifest(data,phase);
   const desired={series,phase,source,sourceType,sourcePrefix,revision,git,config,steps,workers:value('WORKERS',2,20,20),rounds:value('ROUNDS',1,100,4),
-    windows:value('MAX_WINDOWS',1,20,8), strategy:'parameter-partitions-v2', manifestSha256:sha256};
+    windows:value('MAX_WINDOWS',1,20,8), strategy:'parameter-partitions-v2', manifestSha256:sha256,
+    ...(manifest.schema===rangeSchema?{parquetSource:manifest.source}:{})};
   check(r<=desired.rounds && window<=desired.windows,'Round or window is outside the fixed plan');
   roundAllocation(desired,r,manifest);
   if(r>1) check(await hub.json(`${atRound(r-1)}/result.json`),'Previous round is not committed');
@@ -152,6 +162,7 @@ async function plan() {
   const pending=complete?[]:(await markers(desired,r,assignments)).flatMap((m,i)=>m?.done?[]:[{worker:assignments[i].worker,shard:assignments[i].shard}]);
   await output('matrix',JSON.stringify({include:pending})); await output('has_work',String(pending.length>0));
   await summary(`${series} / ${phase}: round ${r}/${desired.rounds}, window ${window}/${desired.windows}, ${pending.length} pending workers.`);
+  if(desired.parquetSource) await summary(`Parquet source: ${desired.parquetSource.repo}@${desired.parquetSource.revision}; no dataset files published.`);
   await summary(`Allocation (worker → data shard): ${assignments.map(a=>`${a.worker}→${a.shard}`).join(', ')}.`);
 }
 async function worker() {
@@ -174,7 +185,7 @@ async function worker() {
   if(production) args.push('--record-offset',String(recordOffset(p,r)));
   let step=state?.step ?? 0;
   if(state) {
-    check(state.dataset===entry.identity && state.weight===weight,'Worker data changed since checkpoint');
+    check(state.dataset===entry.identity && state.weight===weight && (!assigned.rangeKey || state.records===entry.records),'Worker data changed since checkpoint');
     await hub.download(`${dir}/checkpoint.ethpart`,checkpoint);
     const recovered=info(['partition-info',...t,'--checkpoint',checkpoint]);
     check(Number(recovered.step)===step && recovered.optimizer==='1','Partition checkpoint and marker disagree');
@@ -194,6 +205,7 @@ async function worker() {
     check(Number(saved.part)===w && Number(saved.parts)===p.workers && Number(saved.round)===r &&
       saved.dataset===entry.identity && saved.optimizer===(done?'0':'1'),'Unexpected partition output');
     const marker={series,phase,revision,round:r,worker:w,dataShard:assigned.shard,manifestSha256:p.manifestSha256,step,done,weight,dataset:entry.identity};
+    if(assigned.rangeKey) Object.assign(marker,{rangeKey:assigned.rangeKey,records:entry.records});
     if(production) marker.recordOffset=recordOffset(p,r);
     await hub.publish(`${series} ${phase} round ${r} partition ${w} step ${step}`,
       [[`${dir}/checkpoint.ethpart`,checkpoint]],[`${dir}/state.json`,marker]);
@@ -232,6 +244,7 @@ async function finish() {
       '--round',String(r),'--step',String(p.steps),'--out',global]);
     const metrics=info(['eval',...t,'--checkpoint',global,'--data',validation]);
     result={series,phase,source,sourceType,sourcePrefix,revision,manifestSha256:p.manifestSha256,round:r,workers:p.workers,workerSteps:p.steps,validation:metrics};
+    if(p.parquetSource) result.parquetSource=p.parquetSource;
     if(production) Object.assign(result,{channel:'production',git:p.git,
       checkpoint:await fileFacts(global),samplesPerWorker:recordOffset(p,r)+p.steps*p.batch,
       previous:r===1?(p.parent?{series:p.parent.series,round:p.parent.round,checkpoint:p.parent.checkpoint}:pilotCheckpoint)

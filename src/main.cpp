@@ -13,7 +13,7 @@ void usage() {
     std::cout << R"(Ethiel — CPU-only decoder Transformer
 Usage: ethiel COMMAND [--key value ...]
   tokenizer --input text.txt --out tokenizer.ethtok [--vocab 512 --max-bytes 1048576 --min-count 2]
-  prepare --phase pretrain|sft --tokenizer FILE --input FILE --out FILE [--context 100000]
+  prepare --phase pretrain|sft --tokenizer FILE --input FILE|- --out FILE [--context 100000]
   pretrain --tokenizer FILE --data FILE --config FILE --out FILE [--from WEIGHTS] [training controls]
   finetune --tokenizer FILE --data FILE --from FILE --config FILE --out FILE [training controls]
   resume --tokenizer FILE --data FILE --from FILE --out FILE [training controls]
@@ -235,7 +235,7 @@ int main(int argc,char** argv) {
         const auto tok_path=required(f,"tokenizer"); auto tok=Tokenizer::load(tok_path);
         if(cmd=="prepare") {
             auto source=required(f,"input"),out=required(f,"out"); auto phase=phase_of(required(f,"phase"));
-            auto context=number(take(f,"context","100000")); unused(f); distinct(out,tok_path); distinct(out,source);
+            auto context=number(take(f,"context","100000")); unused(f); distinct(out,tok_path); if(source!="-") distinct(out,source);
             prepare(source,out,tok,phase,context); Dataset data(out,tok);
             std::cout<<"dataset: "<<out<<" records="<<data.size()<<" targets="<<data.supervised<<'\n';
         } else if(cmd=="init") {

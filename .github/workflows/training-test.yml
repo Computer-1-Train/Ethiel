@@ -21,8 +21,13 @@ on:
         type: choice
         options: [experiment, production]
         default: experiment
+      input_mode:
+        description: Read original Parquet ranges (source) or legacy prepared files (sealed)
+        type: choice
+        options: [sealed, source]
+        default: sealed
       dataset_revision:
-        description: Same immutable dataset commit SHA used to train the phase
+        description: Same immutable input-manifest commit SHA used to train the phase
         required: true
         type: string
       model_revision:
@@ -38,6 +43,7 @@ jobs:
     env:
       SERIES: ${{ inputs.series }}
       PHASE: ${{ inputs.phase }}
+      ETHIEL_INPUT_MODE: ${{ inputs.input_mode || 'sealed' }}
       ETHIEL_DATASET: ${{ inputs.dataset || 'wikitext-2' }}
       MODEL_CHANNEL: ${{ inputs.channel || 'experiment' }}
       DATA_REVISION: ${{ inputs.dataset_revision }}

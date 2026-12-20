@@ -2,6 +2,7 @@
 #include <queue>
 #include <numeric>
 #include <iomanip>
+#include <iostream>
 #include <sstream>
 #include <tuple>
 
@@ -168,7 +169,9 @@ struct DatasetWriter {
 }
 void prepare(const std::string& source,const std::string& out,const Tokenizer& tok,Phase p,U context) {
     check(context>=2 && context<=100000,"invalid dataset context (2..100000)");
-    auto i=input(source);
+    std::ifstream file;
+    if(source!="-") file=input(source);
+    std::istream& i=source=="-"?std::cin:static_cast<std::istream&>(file);
     atomic_output(out,[&](auto& o){
         DatasetWriter writer(o,tok,p,context);
         uint64_t line_no=0;

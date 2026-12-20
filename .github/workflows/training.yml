@@ -21,8 +21,13 @@ on:
         type: choice
         options: [experiment, production]
         default: experiment
+      input_mode:
+        description: Read original Parquet ranges (source) or legacy prepared files (sealed)
+        type: choice
+        options: [sealed, source]
+        default: sealed
       dataset_revision:
-        description: Immutable 40-character Hugging Face dataset commit SHA
+        description: Immutable commit holding the input manifest
         required: true
         type: string
       workers:
@@ -60,6 +65,7 @@ permissions:
 env:
   SERIES: ${{ inputs.series }}
   PHASE: ${{ inputs.phase }}
+  ETHIEL_INPUT_MODE: ${{ inputs.input_mode || 'sealed' }}
   ETHIEL_DATASET: ${{ inputs.dataset || 'wikitext-2' }}
   MODEL_CHANNEL: ${{ inputs.channel || 'experiment' }}
   DATA_REVISION: ${{ inputs.dataset_revision }}
@@ -174,11 +180,11 @@ jobs:
           if [[ "$NEXT_ROUND" == 0 ]]; then
             gh workflow run training-test.yml --ref "$REF_NAME" \
               -f series="$SERIES" -f phase="$PHASE" -f dataset_revision="$DATA_REVISION" \
-              -f dataset="$ETHIEL_DATASET" -f channel="$MODEL_CHANNEL" -f model_revision="$MODEL_REVISION"
+              -f input_mode="$ETHIEL_INPUT_MODE" -f dataset="$ETHIEL_DATASET" -f channel="$MODEL_CHANNEL" -f model_revision="$MODEL_REVISION"
             exit
           fi
           gh workflow run training.yml --ref "$REF_NAME" \
             -f series="$SERIES" -f phase="$PHASE" -f dataset_revision="$DATA_REVISION" \
-            -f dataset="$ETHIEL_DATASET" -f channel="$MODEL_CHANNEL" \
+            -f input_mode="$ETHIEL_INPUT_MODE" -f dataset="$ETHIEL_DATASET" -f channel="$MODEL_CHANNEL" \
             -f workers="$WORKERS" -f rounds="$ROUNDS" -f max_windows="$MAX_WINDOWS" \
             -f round="$NEXT_ROUND" -f window="$NEXT_WINDOW" -f source_sha="$SOURCE_SHA"

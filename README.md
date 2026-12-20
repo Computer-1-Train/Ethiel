@@ -200,3 +200,27 @@ Run **Matrix training** with `dataset=wikitext-103-v1`, `channel=production`, th
 - **`models/`** is the stable current publication: all 20 FP32 Safetensors shards, their index, the tokenizer, canonical `checkpoint.ethckpt`, and `result.json`. Each validated round promotes the entire set in one Hub commit; a stale promotion is rejected. Load `models/model.safetensors.index.json` for inference or use `models/checkpoint.ethckpt` as the canonical training base.
 - **`checkpoints/<series>/pretrain/`** holds the plan, verified assignments, per-worker recovery snapshots, and assembled round history. Workers publish recoverable optimizer state every 1,000 local steps and before a time-boxed handoff. Rerunning a failed worker uses the latest stored snapshot. Completing a round carries forward the weights and data cursor, but begins a fresh local optimizer schedule for the next round.
 - The workflow dispatches the next window or round until the configured stage completes, then dispatches **Test published model**. Start a new production series when you want to extend that stage; it keeps the same `models/` path. This does not establish long-context model quality; training inputs are still at most 256 positions.
+
+### Direct Hugging Face Parquet input (metadata only)
+
+Use **Prepare Parquet range metadata** for future pretraining on a public Hugging Face dataset that already has Parquet files. Supply `source_repo`, its immutable `source_revision`, and the folder containing `train[-00000-of-00000].parquet` and, if provided by the source, corresponding `validation` and `test` files. The planner reads only Parquet trailers and footers. It publishes a small JSON manifest under `inputs/source-ranges/pretrain/`, then verifies its read-back. It does not upload Parquet, `.ethdata`, or a second tokenizer copy. The manifest pins the tokenizer already used by the production checkpoint.
+
+Start **Matrix training** with `input_mode=source`, `phase=pretrain`, and `dataset_revision` set to the **commit holding the published manifest**, not the upstream corpus commit. Choose `channel=production` to continue the canonical model, and match `workers` to the manifest. The same mode and manifest are passed through automatic continuation and held-out evaluation. For local or custom source selection, run:
+
+```bash
+node scripts/hub/plan-source-ranges.mjs plan source.json range-manifest.json
+node scripts/hub/plan-source-ranges.mjs publish range-manifest.json
+```
+
+Example `source.json` (replace the revision before running):
+
+```json
+{
+  "source": {"repo":"Salesforce/wikitext", "revision":"<40-character upstream commit>", "column":"text"},
+  "prefix":"wikitext-103-v1", "workers":20, "context":256
+}
+```
+
+Each assignment records file paths and half-open, zero-based row and row-group ranges. Training row counts differ by at most one; assignment does not imply token balance. Jobs read only the selected text column in overlapping groups using verified HTTP `206` byte ranges. A boundary group can be shared by two jobs; `200` full-file fallback is rejected. The C++ preprocessor streams the selected rows into temporary, tokenized `.ethdata`; only its integrity metadata and the training checkpoint persist. Checkpoint resume regenerates the same rows and rejects a changed prepared-data fingerprint.
+
+For a train-only source, `heldOutRows` explicitly reserves two disjoint tails (one validation and one test). Row disjointness alone does not flag duplicate articles or protect a pre-existing benchmark from contamination; choose or curate the source before a full Wikipedia run. Existing `sealed` jobs continue using their original prepared files and pinned manifests.
