@@ -1,11 +1,12 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { Hub, requireThat as check } from './transport.mjs';
+import { requireThat as check } from './transport.mjs';
+import { openInputStore } from './input-store.mjs';
 import { manifestName, manifestLimit, validateManifest, verifyLocalFile } from './dataset-metadata.mjs';
 
 try {
   const dir=process.argv[2]; check(dir,'Usage: node scripts/hub/upload-input.mjs STAGED_DIRECTORY');
-  const hub=new Hub('dataset',process.env.HF_INPUT_REPO);
+  const hub=openInputStore();
   const entries=new Set(await readdir(dir)), tok=join(dir,'tokenizer.ethtok');
   check(entries.has('tokenizer.ethtok'),'Missing tokenizer.ethtok');
   const files=[['tokenizer.ethtok',tok]];

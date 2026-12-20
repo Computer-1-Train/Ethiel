@@ -105,17 +105,27 @@ WORKER=1 DATA_SHARD=$(( ROUND % WORKERS )) "${h[@]}" worker
 "${h[@]}" finish | grep -Fx 'next_round=0'
 "${h[@]}" test
 printf 'Matrix workflow integration test passed\n'
+# This full 20-job fixture uses the hardcoded model-repo input namespace, with no repo variables.
+unset HF_INPUT_REPO HF_REPO_ID HF_STATE_REPO
 export SERIES=twenty PHASE=pretrain WORKERS=20 ROUNDS=1 ROUND=1 WINDOW=1
 export DATA_REVISION=1123456789012345678901234567890123456789
 export ETHIEL_CONFIG="$w/twenty.conf"
 sed -e 's/^steps=24$/steps=1/' -e 's/^warmup=2$/warmup=1/' configs/tiny-pretrain.conf > "$ETHIEL_CONFIG"
 for i in {0..19}; do printf 'Training document from source %02d.\n' "$i"; done > "$w/twenty.txt"
-d="$ETHIEL_TEST_HUB/dataset/$HF_INPUT_REPO/$DATA_REVISION"
-./scripts/stage-matrix-data.sh pretrain "$w/tokenizer.ethtok" "$w/twenty.txt" examples/pretrain-val.txt "$w/test.txt" 64 20 "$d" >/dev/null
+staged="$w/default-stage"
+repo_dir="$ETHIEL_TEST_HUB/model/Nexuss0781/ethiel"
+./scripts/stage-matrix-data.sh pretrain "$w/tokenizer.ethtok" "$w/twenty.txt" examples/pretrain-val.txt "$w/test.txt" 64 20 "$staged" >/dev/null
+node scripts/hub/upload-input.mjs "$staged" >/dev/null
+test -f "$repo_dir/main/inputs/wikitext-2/pretrain/dataset-manifest.json"
+test ! -e "$repo_dir/main/tokenizer.ethtok"
+# Snapshot main at a fake immutable commit in the filesystem Hub fixture.
+mkdir -p "$repo_dir/$DATA_REVISION"
+cp -r -- "$repo_dir/main/inputs" "$repo_dir/$DATA_REVISION/"
+node scripts/hub/verify-input-revision.mjs "$DATA_REVISION" pretrain 20 >/dev/null
 "${h[@]}" plan | grep -Fx "matrix=$(node -e 'console.log(JSON.stringify({include:Array.from({length:20},(_,worker)=>({worker,shard:worker}))}))')"
 for i in {0..19}; do WORKER="$i" DATA_SHARD="$i" "${h[@]}" worker >/dev/null; done
 "${h[@]}" finish | grep -Fx 'next_round=0'
-p="$ETHIEL_TEST_HUB/model/$HF_REPO_ID/main/runs/$SERIES/pretrain/published"
+p="$repo_dir/main/runs/$SERIES/pretrain/published"
 shards=("$p"/model-*-of-00020.safetensors)
 (( ${#shards[@]} == 20 ))
 [[ ! -e "$p/global.ethckpt" ]]

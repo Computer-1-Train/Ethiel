@@ -57,7 +57,6 @@ env:
   ROUND: ${{ inputs.round }}
   WINDOW: ${{ inputs.window }}
   SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
-  HF_INPUT_REPO: ${{ vars.HF_INPUT_REPO }}
   HF_STATE_REPO: ${{ vars.HF_REPO_ID || vars.HF_STATE_REPO }}
   HF_STATE_BRANCH: ${{ vars.HF_STATE_BRANCH || 'main' }}
   OMP_NUM_THREADS: '4'

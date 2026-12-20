@@ -2,7 +2,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { Hub } from './transport.mjs';
+import { openInputStore } from './input-store.mjs';
 import { readManifest, downloadInput } from './download-input.mjs';
 import { check, datasetRevision, integer, phaseOK } from './dataset-metadata.mjs';
 
@@ -11,7 +11,7 @@ try {
   const [revision,phase,count]=process.argv.slice(2);
   check(datasetRevision(revision) && phaseOK(phase),'Usage: verify-input-revision.mjs DATASET_COMMIT {pretrain|sft} WORKERS');
   const workers=integer(count,2,20,'worker count');
-  const data=new Hub('dataset',process.env.HF_INPUT_REPO,revision);
+  const data=openInputStore(revision);
   const {manifest,sha256}=await readManifest(data,phase);
   check(manifest.training.length===workers,'Unexpected number of shards in the published manifest');
   temp=await mkdtemp(join(tmpdir(),'ethiel-readiness-'));
@@ -24,6 +24,6 @@ try {
     const entry=await downloadInput({data,manifest,role,tok,path,bin});
     console.log(`Read back ${entry.file}: ${entry.records} records, ${entry.targets} targets`);
   }
-  console.log(`Verified immutable ${phase} input: ${revision} (manifest SHA-256 ${sha256})`);
+  console.log(`Verified immutable ${phase} input ${data.location.repo}:${data.location.prefix || '/'} at ${revision} (manifest SHA-256 ${sha256})`);
 } catch(e) { console.error(e.message); process.exitCode=1; }
 finally { if(temp) await rm(temp,{recursive:true,force:true}); }

@@ -10,8 +10,6 @@ jobs:
   prepare:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      HF_INPUT_REPO: ${{ vars.HF_INPUT_REPO }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,14 +41,14 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          if [[ -z "$HF_INPUT_REPO" || -z "$HF_TOKEN" ]]; then
-            echo '::error title=Training input is not configured::Set HF_INPUT_REPO to an existing Hugging Face dataset repository and configure a token with write access.'
-            echo 'Prepared and sealed successfully. Upload was blocked by a missing HF_INPUT_REPO variable or HF_TOKEN secret.' >> "$GITHUB_STEP_SUMMARY"
+          if [[ -z "$HF_TOKEN" ]]; then
+            echo '::error title=Training input is not configured::Set the HF_TOKEN Actions secret with write access to the input repository.'
             exit 1
           fi
           npm ci --ignore-scripts --prefix scripts/hub
           revision=$(node scripts/hub/upload-input.mjs run/wikitext2-matrix/dataset)
           [[ $revision =~ ^[0-9a-f]{40}$ ]]
           node scripts/hub/verify-input-revision.mjs "$revision" pretrain 20
-          echo "::notice title=Verified training dataset::${HF_INPUT_REPO} at ${revision} (20 shards plus validation and test)"
+          location=$(node --input-type=module -e 'import {inputLocation} from "./scripts/hub/input-store.mjs"; const s=inputLocation(); console.log(`${s.repo}:${s.prefix || "/"}`);')
+          echo "::notice title=Verified training dataset::${location} at ${revision} (20 shards plus validation and test)"
           printf 'Verified dataset revision for Matrix training: `%s`\n' "$revision" | tee -a "$GITHUB_STEP_SUMMARY"

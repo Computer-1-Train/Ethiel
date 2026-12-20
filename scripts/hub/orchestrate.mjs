@@ -3,6 +3,7 @@ import { appendFile, mkdtemp, readFile, readdir, rm, mkdir, copyFile } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Hub, requireThat as check, repoName } from './transport.mjs';
+import { openInputStore, WIKITEXT_INPUT } from "./input-store.mjs";
 import { allocationFor, verifyLocalFile } from "./dataset-metadata.mjs";
 import { readManifest, downloadInput, downloadTokenizer } from "./download-input.mjs";
 
@@ -19,11 +20,11 @@ const series=flag('SERIES','');
 check(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/.test(series),'Invalid series name');
 const phase=flag('PHASE','');
 check(['pretrain','sft'].includes(phase),'PHASE must be pretrain or sft');
-check(env.HF_INPUT_REPO, 'Set HF_INPUT_REPO to the Hugging Face dataset repository containing the prepared shards');
-const source=repoName(env.HF_INPUT_REPO), target=repoName(env.HF_REPO_ID || env.HF_STATE_REPO);
+const target=repoName(env.HF_REPO_ID || env.HF_STATE_REPO || WIKITEXT_INPUT.repo);
 const revision=flag('DATA_REVISION','');
 check(/^[0-9a-f]{40}$/.test(revision),'DATA_REVISION must be an immutable Hugging Face dataset commit SHA');
-const hub=new Hub('model',target,branch), data=new Hub('dataset',source,revision);
+const hub=new Hub('model',target,branch), data=openInputStore(revision);
+const {repo:source,type:sourceType,prefix:sourcePrefix}=data.location;
 const root=`runs/${series}/${phase}`;
 const mode=process.argv[2];
 let work;
@@ -51,7 +52,7 @@ async function roundBase(r) {
 }
 function roundAllocation(p,r,m) {
   check(m.training.length===p.workers,"Worker count must equal the number of files in the dataset manifest");
-  return {schema:'ethiel.allocation.v1',series,phase,round:r,repository:source,revision,manifestSha256:p.manifestSha256,
+  return {schema:'ethiel.allocation.v1',series,phase,round:r,repository:source,sourceType,sourcePrefix,revision,manifestSha256:p.manifestSha256,
     assignments:allocationFor(m,r).map(a=>({worker:a.worker,shard:a.shard,file:m.training[a.shard].file,
       identity:m.training[a.shard].identity,records:m.training[a.shard].records,targets:m.training[a.shard].targets}))};
 }
@@ -72,7 +73,7 @@ function validateMarker(m,p,r,a) {
 }
 async function head() {
   const plan=await hub.json(`${root}/plan.json`);
-  check(plan && plan.source===source && plan.revision===revision && plan.phase===phase && plan.strategy==='parameter-partitions-v2' &&
+  check(plan && plan.source===source && (plan.sourceType??'dataset')===sourceType && (plan.sourcePrefix??'')===sourcePrefix && plan.revision===revision && plan.phase===phase && plan.strategy==='parameter-partitions-v2' &&
     typeof plan.manifestSha256==='string',"Missing or mismatched phase plan");
   return plan;
 }
@@ -88,7 +89,7 @@ async function plan() {
   const contents=await readFile(config,'utf8');
   const steps=integer(contents.match(/^\s*steps\s*=\s*(\d+)\s*(?:#.*)?$/m)?.[1],1,1000000,'steps');
   const {manifest,sha256}=await readManifest(data,phase);
-  const desired={series,phase,source,revision,git,config,steps,workers:value('WORKERS',2,20,20),rounds:value('ROUNDS',1,100,4),
+  const desired={series,phase,source,sourceType,sourcePrefix,revision,git,config,steps,workers:value('WORKERS',2,20,20),rounds:value('ROUNDS',1,100,4),
     windows:value('MAX_WINDOWS',1,20,8), strategy:'parameter-partitions-v2', manifestSha256:sha256};
   check(r<=desired.rounds && window<=desired.windows,'Round or window is outside the fixed plan');
   roundAllocation(desired,r,manifest);
@@ -177,7 +178,7 @@ async function finish() {
     run(['assemble',...t,'--base',base,'--manifest',manifest,'--phase',phase,'--parts',String(p.workers),
       '--round',String(r),'--step',String(p.steps),'--out',global]);
     const metrics=info(['eval',...t,'--checkpoint',global,'--data',validation]);
-    result={series,phase,source,revision,manifestSha256:p.manifestSha256,round:r,workers:p.workers,workerSteps:p.steps,validation:metrics};
+    result={series,phase,source,sourceType,sourcePrefix,revision,manifestSha256:p.manifestSha256,round:r,workers:p.workers,workerSteps:p.steps,validation:metrics};
     // Only the final round is published as a distributable indexed model.
     const files=[[`${dir}/global.ethckpt`,global]];
     if(r===p.rounds) {

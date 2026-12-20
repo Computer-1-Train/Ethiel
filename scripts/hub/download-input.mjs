@@ -1,7 +1,7 @@
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { rm, rename } from 'node:fs/promises';
-import { Hub } from './transport.mjs';
+import { openInputStore } from './input-store.mjs';
 import { check, digest, hexHash, manifestLimit, manifestName, phaseOK, datasetRevision, validateManifest,
   verifyLocalFile, allocationFor, integer, datasetInfo } from './dataset-metadata.mjs';
 
@@ -40,10 +40,10 @@ export async function downloadInput({data,manifest,role,shard,tok,path,bin}) {
 
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   try {
-    const [role,out]=process.argv.slice(2), {HF_INPUT_REPO,DATA_REVISION,PHASE,ROUND,WORKER,DATA_SHARD,DATA_MANIFEST_SHA256}=process.env;
+    const [role,out]=process.argv.slice(2), {DATA_REVISION,PHASE,ROUND,WORKER,DATA_SHARD,DATA_MANIFEST_SHA256}=process.env;
     check(out && ['worker','validation','test'].includes(role),'Usage: node scripts/hub/download-input.mjs {worker|validation|test} OUT_DIR');
     check(datasetRevision(DATA_REVISION),'DATA_REVISION must be an immutable Hugging Face dataset commit SHA');
-    const remote=new Hub('dataset',HF_INPUT_REPO,DATA_REVISION);
+    const remote=openInputStore(DATA_REVISION);
     const {manifest,sha256}=await readManifest(remote,PHASE,DATA_MANIFEST_SHA256);
     let shard;
     if(role==='worker') {
@@ -54,6 +54,6 @@ if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
     }
     const tok=join(out,'tokenizer.ethtok'), path=join(out,role==='worker'?'train.ethdata':`${role}.ethdata`);
     const entry=await downloadInput({data:remote,manifest,role,shard,tok,path,bin:process.env.ETHIEL_BINARY??'./build/ethiel'});
-    console.log(JSON.stringify({role,revision:DATA_REVISION,manifestSha256:sha256,tok,path,entry}));
+    console.log(JSON.stringify({role,source:remote.location,revision:DATA_REVISION,manifestSha256:sha256,tok,path,entry}));
   } catch(e) { console.error(e.message); process.exitCode=1; }
 }
