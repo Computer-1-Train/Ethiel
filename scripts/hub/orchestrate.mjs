@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Hub, requireThat as check, repoName } from './transport.mjs';
 import { openInputStore, WIKITEXT_INPUT } from "./input-store.mjs";
-import { allocationFor, verifyLocalFile } from "./dataset-metadata.mjs";
+import { allocationFor, fileFacts, hexHash, verifyLocalFile } from "./dataset-metadata.mjs";
 import { readManifest, downloadInput, downloadTokenizer } from "./download-input.mjs";
 
 const env=process.env;
@@ -25,7 +25,11 @@ const revision=flag('DATA_REVISION','');
 check(/^[0-9a-f]{40}$/.test(revision),'DATA_REVISION must be an immutable Hugging Face dataset commit SHA');
 const hub=new Hub('model',target,branch), data=openInputStore(revision);
 const {repo:source,type:sourceType,prefix:sourcePrefix}=data.location;
-const root=`runs/${series}/${phase}`;
+const production=flag('MODEL_CHANNEL','experiment')==='production';
+check(!production || phase==='pretrain','The production channel currently accepts pretraining only');
+const root=`${production?'checkpoints':'runs'}/${series}/${phase}`;
+const productionCheckpoint='models/checkpoint.ethckpt';
+const pilotCheckpoint='runs/wikitext2-first-test-20261220/pretrain/round-0001/global.ethckpt';
 const mode=process.argv[2];
 let work;
 const bin=flag('ETHIEL_BINARY','./build/ethiel');
@@ -39,7 +43,21 @@ function run(args,capture=false) {
 function info(args) {
   return Object.fromEntries(run(args,true).split(/\s+/).filter(s=>s.includes('=')).map(s=>s.split('=')));
 }
-function published(p=phase) {return `runs/${series}/${p}/published`;}
+function published(p=phase) {return production?'models':`runs/${series}/${p}/published`;}
+const sameParent=(a,b)=>a?.checkpoint?.sha256===b?.checkpoint?.sha256 && a?.series===b?.series && a?.round===b?.round;
+function checkProductionHead(h) {
+  check(h?.channel==='production' && h.phase==='pretrain' && Number.isInteger(h.round) &&
+    hexHash(h.checkpoint?.sha256) && Number.isSafeInteger(h.checkpoint.bytes) &&
+    Number.isSafeInteger(h.samplesPerWorker) && h.samplesPerWorker>0,'Invalid production model metadata');
+  return h;
+}
+async function requireProductionParent(p,r,modelHub=hub) {
+  const current=await modelHub.json('models/result.json');
+  const expected=r===1?p.parent:await hub.json(`${atRound(r-1)}/result.json`);
+  if(r>1) checkProductionHead(expected);
+  check(expected===null ? current===null : current && sameParent(checkProductionHead(current),expected),
+    'Production model advanced independently; do not overwrite it. Start a new series from the current model.');
+}
 function atRound(r) {return `${root}/round-${String(r).padStart(4,'0')}`;}
 function workerPath(r,w) {return `${atRound(r)}/worker-${String(w).padStart(2,'0')}`;}
 async function roundBase(r) {
@@ -53,7 +71,7 @@ async function roundBase(r) {
 function roundAllocation(p,r,m) {
   check(m.training.length===p.workers,"Worker count must equal the number of files in the dataset manifest");
   return {schema:'ethiel.allocation.v1',series,phase,round:r,repository:source,sourceType,sourcePrefix,revision,manifestSha256:p.manifestSha256,
-    assignments:allocationFor(m,r).map(a=>({worker:a.worker,shard:a.shard,file:m.training[a.shard].file,
+    assignments:allocationFor(m,production?1:r).map(a=>({worker:a.worker,shard:a.shard,file:m.training[a.shard].file,
       identity:m.training[a.shard].identity,records:m.training[a.shard].records,targets:m.training[a.shard].targets}))};
 }
 async function verifyAllocation(p,r,m,create=false) {
@@ -68,13 +86,16 @@ async function verifyAllocation(p,r,m,create=false) {
 function validateMarker(m,p,r,a) {
   check(m && m.round===r && m.worker===a.worker && m.dataShard===a.shard && m.phase===phase && m.series===series &&
     m.revision===revision && m.manifestSha256===p.manifestSha256 && Number.isInteger(m.step) && m.step>0 && m.step<=p.steps &&
-    m.weight===a.targets && m.dataset===a.identity && m.done===(m.step===p.steps),"Invalid or mismatched worker marker");
+    m.weight===a.targets && m.dataset===a.identity && m.done===(m.step===p.steps) && (!production || m.recordOffset===recordOffset(p,r)),"Invalid or mismatched worker marker");
   return m;
+}
+function recordOffset(p,r) {
+  return integer(p.startOffset+(r-1)*p.steps*p.batch,0,4294967295,'production record offset');
 }
 async function head() {
   const plan=await hub.json(`${root}/plan.json`);
   check(plan && plan.source===source && (plan.sourceType??'dataset')===sourceType && (plan.sourcePrefix??'')===sourcePrefix && plan.revision===revision && plan.phase===phase && plan.strategy==='parameter-partitions-v2' &&
-    typeof plan.manifestSha256==='string',"Missing or mismatched phase plan");
+    typeof plan.manifestSha256==='string' && (!production || plan.channel==='production'),"Missing or mismatched phase plan");
   return plan;
 }
 async function markers(p,r,assignments) {
@@ -84,7 +105,7 @@ async function markers(p,r,assignments) {
 }
 async function plan() {
   const r=value('ROUND',1,100,1), window=value('WINDOW',1,20,1);
-  const config=flag('ETHIEL_CONFIG',`configs/actions-${phase}.conf`);
+  const config=flag('ETHIEL_CONFIG',production?'configs/production-wikitext103.conf':`configs/actions-${phase}.conf`);
   const git=execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
   const contents=await readFile(config,'utf8');
   const steps=integer(contents.match(/^\s*steps\s*=\s*(\d+)\s*(?:#.*)?$/m)?.[1],1,1000000,'steps');
@@ -95,6 +116,17 @@ async function plan() {
   roundAllocation(desired,r,manifest);
   if(r>1) check(await hub.json(`${atRound(r-1)}/result.json`),'Previous round is not committed');
   const current=await hub.json(`${root}/plan.json`);
+  const complete=await hub.json(`${atRound(r)}/result.json`);
+  if(production) {
+    const batch=integer(contents.match(/^\s*batch\s*=\s*(\d+)\s*(?:#.*)?$/m)?.[1],1,65536,'batch');
+    const live=current?null:await hub.json('models/result.json');
+    const parent=current?current.parent:live?checkProductionHead(live):null;
+    if(parent) check(parent.workers===desired.workers,'Production channel must keep the same number of owners');
+    const startOffset=parent?.revision===revision && parent.sourcePrefix===sourcePrefix?parent.samplesPerWorker:0;
+    Object.assign(desired,{channel:'production',batch,parent,startOffset});
+    recordOffset(desired,r);
+    if(!complete) await requireProductionParent(desired,r);
+  }
   if(current) check(JSON.stringify(current)===JSON.stringify(desired),'Plan changed: reuse the original inputs and commit or choose a new series');
   else {
     check(r===1 && window===1,'New series must start at round 1, window 1');
@@ -104,13 +136,19 @@ async function plan() {
     if(phase==='pretrain') {
       const tok=join(work,'tokenizer.ethtok'), base=join(work,'initial.ethckpt');
       await downloadTokenizer(data,manifest,tok);
-      run(['init','--tokenizer',tok,'--config',config,'--out',base]);
+      if(production) {
+        const seed=desired.parent?productionCheckpoint:pilotCheckpoint;
+        await hub.download(seed,base);
+        if(desired.parent) await verifyLocalFile(base,desired.parent.checkpoint);
+        const meta=info(['inspect','--tokenizer',tok,'--checkpoint',base]);
+        check(meta.phase==='pretrain' && meta.optimizer==='0','Production seed must be canonical pretrained weights');
+        await summary(`Production bootstrap checkpoint: ${seed} (step ${meta.step}).`);
+      } else run(['init','--tokenizer',tok,'--config',config,'--out',base]);
       files.push([await roundBase(1),base]);
     }
     await hub.publish(`Initialize ${series} ${phase}`,files,[`${root}/plan.json`,desired]);
   }
   const assignments=await verifyAllocation(desired,r,manifest,true);
-  const complete=await hub.json(`${atRound(r)}/result.json`);
   const pending=complete?[]:(await markers(desired,r,assignments)).flatMap((m,i)=>m?.done?[]:[{worker:assignments[i].worker,shard:assignments[i].shard}]);
   await output('matrix',JSON.stringify({include:pending})); await output('has_work',String(pending.length>0));
   await summary(`${series} / ${phase}: round ${r}/${desired.rounds}, window ${window}/${desired.windows}, ${pending.length} pending workers.`);
@@ -128,29 +166,43 @@ async function worker() {
   const base=join(work,'base.ethckpt'), checkpoint=join(work,'worker.ethpart');
   const entry=await downloadInput({data,manifest,role:'worker',shard:assigned.shard,tok,path:dataset,bin});
   await hub.download(await roundBase(r),base);
+  if(production && r>1) await verifyLocalFile(base,(await hub.json(`${atRound(r-1)}/result.json`)).checkpoint);
   const t=['--tokenizer',tok], d=[...t,'--data',dataset];
   const weight=entry.targets;
-  const args=[phase==='sft'?'finetune':'pretrain','--config',p.config,'--seed-offset',String(r-1),
+  const args=[phase==='sft'?'finetune':'pretrain','--config',p.config,'--seed-offset',String(production?0:r-1),
     '--from',base,'--parts',String(p.workers),'--part',String(w),'--round',String(r)];
+  if(production) args.push('--record-offset',String(recordOffset(p,r)));
+  let step=state?.step ?? 0;
   if(state) {
     check(state.dataset===entry.identity && state.weight===weight,'Worker data changed since checkpoint');
     await hub.download(`${dir}/checkpoint.ethpart`,checkpoint);
     const recovered=info(['partition-info',...t,'--checkpoint',checkpoint]);
-    check(Number(recovered.step)===state.step && recovered.optimizer==='1','Partition checkpoint and marker disagree');
-    args.push('--recover',checkpoint);
+    check(Number(recovered.step)===step && recovered.optimizer==='1','Partition checkpoint and marker disagree');
   }
-  const remaining=budget-Math.floor((Date.now()-started)/1000);
-  check(remaining>0,'Input transfer exhausted the worker budget; reduce shard size or increase the test budget');
-  run([...args,...d,'--out',checkpoint,'--until',String(p.steps),'--seconds',String(remaining),'--save-every','25','--log-every','5']);
-  const saved=info(['partition-info',...t,'--checkpoint',checkpoint]);
-  const step=integer(saved.step,(state?.step ?? 0)+1,p.steps,'partition checkpoint step');
-  const done=step===p.steps;
-  check(Number(saved.part)===w && Number(saved.parts)===p.workers && Number(saved.round)===r &&
-    saved.dataset===entry.identity && saved.optimizer===(done?'0':'1'),'Unexpected partition output');
-  const marker={series,phase,revision,round:r,worker:w,dataShard:assigned.shard,manifestSha256:p.manifestSha256,step,done,weight,dataset:entry.identity};
-  await hub.publish(`${series} ${phase} round ${r} partition ${w} step ${step}`,
-    [[`${dir}/checkpoint.ethpart`,checkpoint]],[`${dir}/state.json`,marker]);
-  await summary(`Partition ${w} (${entry.file}, ${entry.records} records, ${entry.targets} targets): ${step}/${p.steps} updates (${done?'complete; owned tensors stored':'paused; owned tensors and optimizer stored'}).`);
+  const interval=production?value('TRAIN_PUBLISH_STEPS',1,1000000,1000):p.steps;
+  while(step<p.steps) {
+    const remaining=budget-Math.floor((Date.now()-started)/1000);
+    if(remaining<=0 && step>(state?.step ?? 0)) return; // a recoverable checkpoint was just published
+    check(remaining>0,'Input transfer exhausted the worker budget');
+    const until=Math.min(p.steps,(Math.floor(step/interval)+1)*interval);
+    const recovery=step?['--recover',checkpoint]:[];
+    run([...args,...recovery,...d,'--out',checkpoint,'--until',String(until),'--seconds',String(remaining),
+      '--save-every',production?'250':'25','--log-every',production?'100':'5']);
+    const saved=info(['partition-info',...t,'--checkpoint',checkpoint]);
+    step=integer(saved.step,step+1,until,'partition checkpoint step');
+    const done=step===p.steps;
+    check(Number(saved.part)===w && Number(saved.parts)===p.workers && Number(saved.round)===r &&
+      saved.dataset===entry.identity && saved.optimizer===(done?'0':'1'),'Unexpected partition output');
+    const marker={series,phase,revision,round:r,worker:w,dataShard:assigned.shard,manifestSha256:p.manifestSha256,step,done,weight,dataset:entry.identity};
+    if(production) marker.recordOffset=recordOffset(p,r);
+    await hub.publish(`${series} ${phase} round ${r} partition ${w} step ${step}`,
+      [[`${dir}/checkpoint.ethpart`,checkpoint]],[`${dir}/state.json`,marker]);
+    console.log(`Checkpoint stored: worker=${w} shard=${assigned.shard} step=${step}/${p.steps}`);
+    if(done || step<until || !production) {
+      await summary(`Partition ${w} (${entry.file}, ${entry.records} records, ${entry.targets} targets): ${step}/${p.steps} updates (${done?'complete; owned tensors stored':'paused; owned tensors and optimizer stored'}).`);
+      break;
+    }
+  }
 }
 async function finish() {
   const p=await head(), r=value('ROUND',1,p.rounds,1), window=value('WINDOW',1,p.windows,1), dir=atRound(r);
@@ -158,6 +210,7 @@ async function finish() {
   const assignments=await verifyAllocation(p,r,inputMetadata);
   let result=await hub.json(`${dir}/result.json`);
   if(!result) {
+    if(production) await requireProductionParent(p,r);
     const entries=await markers(p,r,assignments);
     if(entries.some(m=>!m?.done)) {
       check(window<p.windows,'Window limit reached. Check the Hub worker markers/logs; no further workflow was queued.');
@@ -179,34 +232,55 @@ async function finish() {
       '--round',String(r),'--step',String(p.steps),'--out',global]);
     const metrics=info(['eval',...t,'--checkpoint',global,'--data',validation]);
     result={series,phase,source,sourceType,sourcePrefix,revision,manifestSha256:p.manifestSha256,round:r,workers:p.workers,workerSteps:p.steps,validation:metrics};
-    // Only the final round is published as a distributable indexed model.
+    if(production) Object.assign(result,{channel:'production',git:p.git,
+      checkpoint:await fileFacts(global),samplesPerWorker:recordOffset(p,r)+p.steps*p.batch,
+      previous:r===1?(p.parent?{series:p.parent.series,round:p.parent.round,checkpoint:p.parent.checkpoint}:pilotCheckpoint)
+        :{series,round:r-1,checkpoint:(await hub.json(`${atRound(r-1)}/result.json`)).checkpoint}});
+    // Production promotes every consolidated round. Experiments only export the final round.
     const files=[[`${dir}/global.ethckpt`,global]];
-    if(r===p.rounds) {
+    if(production || r===p.rounds) {
       const bundle=join(work,'bundle'); await mkdir(bundle);
       run(['export',...t,'--checkpoint',global,'--out',join(bundle,'model.safetensors.index.json'),'--shard-count',String(p.workers)]);
       await copyFile(tok,join(bundle,'tokenizer.ethtok'));
       for(const file of await readdir(bundle)) files.push([`${published()}/${file}`,join(bundle,file)]);
+      if(production) files.push([productionCheckpoint,global]);
       files.push([`${published()}/result.json`,new Blob([JSON.stringify(result)+'\n'])]);
     }
-    await hub.publish(`${series} ${phase} assemble round ${r}`,files,[`${dir}/result.json`,result]);
+    const modelParent=production && !hub.local?await hub.snapshotModel():null;
+    if(production) await requireProductionParent(p,r,modelParent ?? hub);
+    const committed=await hub.publish(`${series} ${phase} assemble round ${r}`,files,[`${dir}/result.json`,result],modelParent?.revision);
+    if(production && !hub.local) {
+      const oid=committed?.commit?.oid;
+      check(/^[0-9a-f]{40}$/.test(oid ?? ''),'Missing production model revision');
+      const publishedHub=new Hub('model',target,oid);
+      check(sameParent(await publishedHub.json('models/result.json'),result),'Published production metadata read-back failed');
+      const probe=join(work,'published.ethckpt');
+      await publishedHub.download(productionCheckpoint,probe);
+      await verifyLocalFile(probe,result.checkpoint);
+      await output('model_revision',oid);
+      console.log(`::notice title=Production model published::${target}/models at ${oid}; round ${r}/${p.rounds}`);
+    }
   }
   await summary(`Round ${r}/${p.rounds} consolidated. Validation: ${JSON.stringify(result.validation)}`);
   await output('next_round',r<p.rounds?r+1:0); await output('next_window',r<p.rounds?1:0);
 }
 async function test() {
-  const result=await hub.json(`${published()}/result.json`);
-  check(result && revision===result.revision && source===result.source && typeof result.manifestSha256==='string','Published result missing or dataset revision differs from the training plan');
+  const requested=flag('MODEL_REVISION','');
+  check(!requested || /^[0-9a-f]{40}$/.test(requested),'Invalid model revision');
+  const modelHub=requested?new Hub('model',target,requested):production?await hub.snapshotModel():hub;
+  const result=await modelHub.json(`${published()}/result.json`);
+  check(result && result.series===series && revision===result.revision && source===result.source && (result.sourcePrefix??'')===sourcePrefix && typeof result.manifestSha256==='string','Published result missing or dataset revision differs from the training plan');
   const index=join(work,'model.safetensors.index.json'), tok=join(work,'tokenizer.ethtok'), heldout=join(work,'test.ethdata');
-  await hub.download(`${published()}/model.safetensors.index.json`,index);
+  await modelHub.download(`${published()}/model.safetensors.index.json`,index);
   const {weight_map}=JSON.parse(await readFile(index,'utf8'));
   for(const file of new Set(Object.values(weight_map))) {
     check(/^model-\d{5}-of-\d{5}\.safetensors$/.test(file),'Invalid shard filename');
-    await hub.download(`${published()}/${file}`,join(work,file));
+    await modelHub.download(`${published()}/${file}`,join(work,file));
   }
   const {manifest}=await readManifest(data,phase,result.manifestSha256);
   await downloadInput({data,manifest,role:'test',tok,path:heldout,bin});
   const publishedTok=join(work,'published-tokenizer.ethtok');
-  await hub.download(`${published()}/tokenizer.ethtok`,publishedTok);
+  await modelHub.download(`${published()}/tokenizer.ethtok`,publishedTok);
   await verifyLocalFile(publishedTok,manifest.tokenizer);
   const metrics=info(['eval','--tokenizer',tok,'--checkpoint',index,'--data',heldout]);
   const report=`Held-out ${series}/${phase} test (round ${result.round}): ${JSON.stringify(metrics)}`;

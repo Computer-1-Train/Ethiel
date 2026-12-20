@@ -29,7 +29,7 @@ Usage: ethiel COMMAND [--key value ...]
 Partition training: --from BASE --parts N --part N --round N [--recover FILE]
   generate --tokenizer FILE --checkpoint FILE --prompt TEXT [sampling controls]
   chat --tokenizer FILE --checkpoint FILE [--prompt TEXT --system TEXT] [sampling controls]
-Training controls: --val FILE --until STEP --save-every N --eval-every N --eval-limit N --log-every N --seconds N --seed-offset N
+Training controls: --val FILE --until STEP --save-every N --eval-every N --eval-limit N --log-every N --seconds N --seed-offset N --record-offset N
 Sampling controls: --max-new N --temperature F --top-k N --top-p F --seed N --prefill N
 Any command: --threads N (OpenMP; see README for configurations and formats)
 )";
@@ -80,7 +80,9 @@ void train(const std::string& cmd,Fields& f,const Tokenizer& tok,const std::stri
     const auto evals=number(take(f,"eval_every","100")), limit=number(take(f,"eval_limit","0"));
     const auto logs=number(take(f,"log_every","1"));
     const auto seconds=number(take(f,"seconds","0")), offset=number(take(f,"seed_offset","0"));
+    const auto record_offset=number(take(f,"record_offset","0"));
     const bool partitioned=f.contains("parts");
+    check(!record_offset || partitioned,"record offset requires a planned partition run");
     Partition partition; std::string recovery;
     if(partitioned) {
         partition={number(required(f,"part")),number(required(f,"parts")),number(required(f,"round")),0};
@@ -136,10 +138,10 @@ void train(const std::string& cmd,Fields& f,const Tokenizer& tok,const std::stri
     }
     U stop=until?until:s.plan.steps; check(stop>s.step && stop<=s.plan.steps,"nothing to run or --until exceeds configured steps");
     Order order(data.size(),s.plan.seed); std::cout << name(s.phase)<<" parameters="<<model->parameter_count()
-        <<" context="<<model->c.context<<" records="<<data.size()<<" starting_step="<<s.step<<'\n'<<std::flush;
+        <<" context="<<model->c.context<<" records="<<data.size()<<" starting_step="<<s.step<<" record_offset="<<record_offset<<'\n'<<std::flush;
     while(s.step<stop) {
         const U step=s.step+1;
-        const uint64_t cursor=uint64_t(s.step)*s.plan.batch;
+        const uint64_t cursor=record_offset+uint64_t(s.step)*s.plan.batch;
         std::vector<size_t> indices; indices.reserve(s.plan.batch);
         uint64_t count=0;
         for(U j=0;j<s.plan.batch;++j) { auto idx=order.at(cursor+j); indices.push_back(idx); count+=data.target_count(idx); }

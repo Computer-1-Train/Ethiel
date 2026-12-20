@@ -11,10 +11,24 @@ on:
         type: choice
         required: true
         options: [pretrain, sft]
+      dataset:
+        description: Built-in processed dataset
+        type: choice
+        options: [wikitext-2, wikitext-103-v1]
+        default: wikitext-2
+      channel:
+        description: Model publication channel (production uses models/)
+        type: choice
+        options: [experiment, production]
+        default: experiment
       dataset_revision:
         description: Same immutable dataset commit SHA used to train the phase
         required: true
         type: string
+      model_revision:
+        description: Optional immutable Hugging Face model commit SHA
+        type: string
+        required: false
 permissions:
   contents: read
 jobs:
@@ -24,7 +38,10 @@ jobs:
     env:
       SERIES: ${{ inputs.series }}
       PHASE: ${{ inputs.phase }}
+      ETHIEL_DATASET: ${{ inputs.dataset || 'wikitext-2' }}
+      MODEL_CHANNEL: ${{ inputs.channel || 'experiment' }}
       DATA_REVISION: ${{ inputs.dataset_revision }}
+      MODEL_REVISION: ${{ inputs.model_revision }}
       HF_STATE_REPO: ${{ vars.HF_REPO_ID || vars.HF_STATE_REPO }}
       HF_STATE_BRANCH: ${{ vars.HF_STATE_BRANCH || 'main' }}
       OMP_NUM_THREADS: '4'

@@ -1,0 +1,32 @@
+name: Launch initial WikiText-103 production series
+on:
+  push:
+    branches: [arena/24f95dd9-ethiel]
+    paths: [.github/workflows/launch-wikitext103-production.yml]
+permissions:
+  actions: write
+  checks: read
+jobs:
+  launch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      REF_NAME: ${{ github.ref_name }}
+      SOURCE_SHA: ${{ github.sha }}
+      PREP_RUN: '50637737054'
+    steps:
+      - name: Launch only after immutable dataset read-back passed
+        run: |
+          gh run watch "$PREP_RUN" --interval 30 --exit-status
+          [[ $(gh run view "$PREP_RUN" --json conclusion --jq .conclusion) == success ]]
+          job=$(gh api "repos/$GH_REPO/actions/runs/$PREP_RUN/jobs" --jq '.jobs[] | select(.name=="prepare" and .conclusion=="success") | .id')
+          [[ $job =~ ^[0-9]+$ ]]
+          revision=$(gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[] | select(.title=="Verified production dataset") | .message')
+          [[ $revision =~ ^[0-9a-f]{40}$ ]]
+          gh workflow run training.yml --ref "$REF_NAME" \
+            -f series=wikitext103-production-20261220 -f phase=pretrain \
+            -f dataset=wikitext-103-v1 -f dataset_revision="$revision" -f channel=production \
+            -f workers=20 -f rounds=10 -f max_windows=8 -f round=1 -f window=1 -f source_sha="$SOURCE_SHA"
+          echo "::notice title=Production matrix dispatched::wikitext103-production-20261220 using input revision $revision"

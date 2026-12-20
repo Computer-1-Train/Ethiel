@@ -131,3 +131,38 @@ shards=("$p"/model-*-of-00020.safetensors)
 [[ ! -e "$p/global.ethckpt" ]]
 "${h[@]}" test
 printf '20-owner indexed model publication passed\n'
+# Production: bootstrap from pilot, publish every round, and continue across series.
+export ETHIEL_DATASET=wikitext-103-v1 MODEL_CHANNEL=production
+export SERIES=production-fixture ROUNDS=2 TRAIN_PUBLISH_STEPS=1
+cp "$ETHIEL_CONFIG" "$w/production.conf"
+sed -i 's/^steps=1$/steps=2/' "$w/production.conf"
+export ETHIEL_CONFIG="$w/production.conf"
+pilot="$repo_dir/main/runs/wikitext2-first-test-20261220/pretrain/round-0001"
+mkdir -p "$pilot"
+cp "$repo_dir/main/runs/twenty/pretrain/round-0001/global.ethckpt" "$pilot/global.ethckpt"
+node scripts/hub/upload-input.mjs "$staged" >/dev/null
+cp -r "$repo_dir/main/inputs/wikitext-103-v1" "$repo_dir/$DATA_REVISION/inputs/"
+canonical="$repo_dir/main/models"
+prod="$repo_dir/main/checkpoints/$SERIES/pretrain"
+round_workers() {
+    "${h[@]}" plan | grep -F '"worker":19,"shard":19'
+    for i in {0..19}; do WORKER="$i" DATA_SHARD="$i" "${h[@]}" worker >/dev/null; done
+}
+round_workers
+cmp "$pilot/global.ethckpt" "$prod/initial.ethckpt"
+"${h[@]}" finish | grep -Fx 'next_round=2'
+cmp "$prod/round-0001/global.ethckpt" "$canonical/checkpoint.ethckpt"
+shards=("$canonical"/model-*-of-00020.safetensors)
+(( ${#shards[@]} == 20 ))
+"${h[@]}" test
+export ROUND=2
+round_workers
+"${h[@]}" finish | grep -Fx 'next_round=0'
+cmp "$prod/round-0002/global.ethckpt" "$canonical/checkpoint.ethckpt"
+grep -F '"recordOffset":4' "$prod/round-0002/worker-00/state.json"
+export SERIES=production-next ROUND=1 ROUNDS=1
+"${h[@]}" plan | grep -F '"worker":19,"shard":19'
+next="$repo_dir/main/checkpoints/$SERIES/pretrain"
+cmp "$canonical/checkpoint.ethckpt" "$next/initial.ethckpt"
+grep -F '"startOffset":8' "$next/plan.json"
+printf 'Production checkpoint and data cursor continuity passed\n'

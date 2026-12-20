@@ -49,7 +49,7 @@ if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
     if(role==='worker') {
       const w=integer(WORKER,0,manifest.training.length-1,'WORKER');
       const r=integer(ROUND??'1',1,100,'ROUND');
-      shard=allocationFor(manifest,r)[w].shard;
+      shard=allocationFor(manifest,process.env.MODEL_CHANNEL==='production'?1:r)[w].shard;
       if(DATA_SHARD!==undefined) check(integer(DATA_SHARD,0,manifest.training.length-1,'DATA_SHARD')===shard,'Worker/shard assignment mismatch');
     }
     const tok=join(out,'tokenizer.ethtok'), path=join(out,role==='worker'?'train.ethdata':`${role}.ethdata`);

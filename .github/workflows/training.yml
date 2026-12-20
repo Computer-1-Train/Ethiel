@@ -11,6 +11,16 @@ on:
         type: choice
         required: true
         options: [pretrain, sft]
+      dataset:
+        description: Built-in processed dataset
+        type: choice
+        options: [wikitext-2, wikitext-103-v1]
+        default: wikitext-2
+      channel:
+        description: Model publication channel (production uses models/)
+        type: choice
+        options: [experiment, production]
+        default: experiment
       dataset_revision:
         description: Immutable 40-character Hugging Face dataset commit SHA
         required: true
@@ -41,7 +51,7 @@ on:
         required: false
 
 concurrency:
-  group: ethiel-training-${{ inputs.series }}
+  group: ethiel-training-${{ inputs.channel == 'production' && 'production' || inputs.series }}
   cancel-in-progress: false
 
 permissions:
@@ -50,6 +60,8 @@ permissions:
 env:
   SERIES: ${{ inputs.series }}
   PHASE: ${{ inputs.phase }}
+  ETHIEL_DATASET: ${{ inputs.dataset || 'wikitext-2' }}
+  MODEL_CHANNEL: ${{ inputs.channel || 'experiment' }}
   DATA_REVISION: ${{ inputs.dataset_revision }}
   WORKERS: ${{ inputs.workers }}
   ROUNDS: ${{ inputs.rounds }}
@@ -124,6 +136,7 @@ jobs:
     outputs:
       next_round: ${{ steps.finish.outputs.next_round }}
       next_window: ${{ steps.finish.outputs.next_window }}
+      model_revision: ${{ steps.finish.outputs.model_revision }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -144,7 +157,7 @@ jobs:
 
   dispatch:
     needs: consolidate
-    if: needs.consolidate.result == 'success' && needs.consolidate.outputs.next_round != '0'
+    if: needs.consolidate.result == 'success' && (needs.consolidate.outputs.next_round != '0' || inputs.channel == 'production')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -155,9 +168,17 @@ jobs:
       GH_REPO: ${{ github.repository }}
       NEXT_ROUND: ${{ needs.consolidate.outputs.next_round }}
       NEXT_WINDOW: ${{ needs.consolidate.outputs.next_window }}
+      MODEL_REVISION: ${{ needs.consolidate.outputs.model_revision }}
     steps:
       - run: |
+          if [[ "$NEXT_ROUND" == 0 ]]; then
+            gh workflow run training-test.yml --ref "$REF_NAME" \
+              -f series="$SERIES" -f phase="$PHASE" -f dataset_revision="$DATA_REVISION" \
+              -f dataset="$ETHIEL_DATASET" -f channel="$MODEL_CHANNEL" -f model_revision="$MODEL_REVISION"
+            exit
+          fi
           gh workflow run training.yml --ref "$REF_NAME" \
             -f series="$SERIES" -f phase="$PHASE" -f dataset_revision="$DATA_REVISION" \
+            -f dataset="$ETHIEL_DATASET" -f channel="$MODEL_CHANNEL" \
             -f workers="$WORKERS" -f rounds="$ROUNDS" -f max_windows="$MAX_WINDOWS" \
             -f round="$NEXT_ROUND" -f window="$NEXT_WINDOW" -f source_sha="$SOURCE_SHA"

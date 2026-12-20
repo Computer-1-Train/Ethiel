@@ -1,4 +1,4 @@
-import { commit, downloadFile } from '@huggingface/hub';
+import { commit, downloadFile, modelInfo } from '@huggingface/hub';
 import { openAsBlob, createWriteStream } from 'node:fs';
 import { copyFile, mkdir, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -44,6 +44,13 @@ export class Hub {
     return retry(() => downloadFile({repo:{type:this.type,name:this.name}, path:file, revision:this.revision,
       accessToken:this.accessToken, parallelDownloads:false, fetch:(req,opt)=>fetch(req,{...opt,cache:'no-store'})}));
   }
+  async snapshotModel() {
+    if(this.local) return this;
+    const {sha}=await retry(()=>modelInfo({name:this.name,revision:this.revision,additionalFields:['sha'],
+      accessToken:this.accessToken,fetch:(req,opt)=>fetch(req,{...opt,cache:'no-store'})}));
+    requireThat(/^[0-9a-f]{40}$/.test(sha ?? ''),'Could not resolve an immutable model revision');
+    return new Hub('model',this.name,sha);
+  }
   async json(file) {
     const b = await this.blob(file);
     if (!b) return null;
@@ -63,12 +70,12 @@ export class Hub {
     const file=".gitattributes";
     const blob=await this.blob(file);
     const old=blob ? await blob.text() : "";
-    const lines=["*.ethckpt", "*.ethpart", "*.ethdata", "*.safetensors"].map(glob=>`${glob} filter=lfs diff=lfs merge=lfs -text`);
+    const lines=["*.ethckpt", "*.ethpart", "*.ethdata", "*.safetensors", "train-shards.tsv"].map(glob=>`${glob} filter=lfs diff=lfs merge=lfs -text`);
     const existing=new Set(old.split(/\r?\n/));
     const missing=lines.filter(line=>!existing.has(line));
     if(missing.length) await this.publish("Track Ethiel binary artifacts with LFS",[[file,new Blob([old.trimEnd()+"\n"+missing.join("\n")+"\n"])]]);
   }
-  async publish(title, files, marker) {
+  async publish(title, files, marker, parentCommit) {
     // Last operation is the completion marker. The Hub makes the commit visible atomically.
     const entries = [...files, ...(marker ? [[marker[0], new Blob([JSON.stringify(marker[1])+'\n'])]] : [])];
     if (this.local) {
@@ -81,7 +88,7 @@ export class Hub {
     } else {
       const operations = await Promise.all(entries.map(async ([path,source]) => ({operation:'addOrUpdate',path:safePath(path),
         content:typeof source === 'string' ? await openAsBlob(source) : source})));
-      return retry(() => commit({repo:{type:this.type,name:this.name},branch:this.revision,title,operations,accessToken:this.accessToken}));
+      return retry(() => commit({repo:{type:this.type,name:this.name},branch:this.revision,parentCommit,title,operations,accessToken:this.accessToken}));
     }
   }
 }
