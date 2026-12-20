@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# Force CLI protocol output to stdout even when the integration fixture runs inside Actions.
+unset GITHUB_OUTPUT GITHUB_STEP_SUMMARY
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+b=./build/ethiel
+w=$(mktemp -d)
+trap 'rm -rf "$w"' EXIT
+export ETHIEL_TEST_HUB="$w/hub" HF_INPUT_REPO='tests/data' HF_REPO_ID='tests/models'
+export HF_STATE_BRANCH=main SERIES=local PHASE=pretrain
+export DATA_REVISION=0123456789012345678901234567890123456789
+export WORKERS=2 ROUNDS=2 MAX_WINDOWS=3 TRAIN_SECONDS=20
+h=(node scripts/hub/orchestrate.mjs)
+d="$ETHIEL_TEST_HUB/dataset/$HF_INPUT_REPO/$DATA_REVISION"
+r="$ETHIEL_TEST_HUB/model/$HF_REPO_ID/main/runs/$SERIES"
+"$b" tokenizer --input examples/pretrain.txt --out "$w/tokenizer.ethtok" --vocab 320
+printf '%s\n' 'This is a separate test document.' > "$w/test.txt"
+printf 'user:What grows in a garden?\tassistant:Flowers.\n' > "$w/test.tsv"
+./scripts/stage-matrix-data.sh pretrain "$w/tokenizer.ethtok" examples/pretrain.txt examples/pretrain-val.txt "$w/test.txt" 64 2 "$d"
+./scripts/stage-matrix-data.sh sft "$w/tokenizer.ethtok" examples/sft.tsv examples/sft-val.tsv "$w/test.tsv" 64 2 "$d"
+sed "s/^steps=24$/steps=500000/" configs/tiny-pretrain.conf > "$w/time.conf"
+"$b" pretrain --config "$w/time.conf" --tokenizer "$w/tokenizer.ethtok" --data "$d/pretrain/train-00.ethdata" \
+    --out "$w/timed.ethckpt" --seconds 1 --save-every 0 --log-every 0 | grep -E '^handoff step=[1-9][0-9]*$'
+"$b" inspect --tokenizer "$w/tokenizer.ethtok" --checkpoint "$w/timed.ethckpt" | grep -F 'optimizer=1'
+# Multiple tensors assigned to each owner exercise real multi-file indexes.
+cat > "$w/pretrain.conf" <<'CFG'
+context=100000
+dim=128
+layers=3
+heads=4
+kv_heads=2
+hidden=352
+steps=3
+batch=1
+warmup=1
+CFG
+export ETHIEL_CONFIG="$w/pretrain.conf" ROUND=1 WINDOW=1
+"${h[@]}" plan | grep -F 'matrix=[0,1]'
+# Force a clean one-step interruption to simulate the trainer returning a time-boxed handoff.
+cat > "$w/one-step" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+args=("$@")
+if [[ $1 == pretrain ]]; then
+    for ((i=1;i<${#args[@]};i++)); do
+        if [[ ${args[i]} == --until ]]; then args[i+1]=1; break; fi
+    done
+fi
+exec ./build/ethiel "${args[@]}"
+SH
+chmod +x "$w/one-step"
+WORKER=0 ETHIEL_BINARY="$w/one-step" "${h[@]}" worker
+WORKER=1 "${h[@]}" worker
+"${h[@]}" finish | grep -Fx 'next_window=2'
+export WINDOW=2
+"${h[@]}" plan | grep -F 'matrix=[0]'
+WORKER=0 "${h[@]}" worker
+"${h[@]}" finish | grep -Fx 'next_round=2'
+export ROUND=2 WINDOW=1
+"${h[@]}" plan | grep -F 'matrix=[0,1]'
+WORKER=0 "${h[@]}" worker
+WORKER=1 "${h[@]}" worker
+"${h[@]}" finish | grep -Fx 'next_round=0'
+"${h[@]}" test
+p="$r/pretrain/published"
+shopt -s nullglob
+shards=("$p"/*.safetensors)
+(( ${#shards[@]} == WORKERS ))
+args=(eval --tokenizer "$p/tokenizer.ethtok" --data "$d/pretrain/test.ethdata")
+"$b" "${args[@]}" --checkpoint "$p/model.safetensors.index.json" > "$w/sharded"
+"$b" "${args[@]}" --checkpoint "$r/pretrain/round-0002/global.ethckpt" > "$w/native"
+cmp "$w/native" "$w/sharded"
+mv "${shards[0]}" "$w/missing"
+if "$b" "${args[@]}" --checkpoint "$p/model.safetensors.index.json"; then exit 1; fi
+mv "$w/missing" "${shards[0]}"
+export PHASE=sft ROUNDS=1 ROUND=1
+cat > "$w/sft.conf" <<'CFG'
+steps=2
+batch=1
+warmup=1
+CFG
+export ETHIEL_CONFIG="$w/sft.conf"
+"${h[@]}" plan | grep -F 'matrix=[0,1]'
+WORKER=0 "${h[@]}" worker
+WORKER=1 "${h[@]}" worker
+"${h[@]}" finish | grep -Fx 'next_round=0'
+"${h[@]}" test
+printf 'Matrix workflow integration test passed\n'
+export SERIES=twenty PHASE=pretrain WORKERS=20 ROUNDS=1 ROUND=1 WINDOW=1
+export DATA_REVISION=1123456789012345678901234567890123456789
+export ETHIEL_CONFIG="$w/twenty.conf"
+sed -e 's/^steps=24$/steps=1/' -e 's/^warmup=2$/warmup=1/' configs/tiny-pretrain.conf > "$ETHIEL_CONFIG"
+for i in {0..19}; do printf 'Training document from source %02d.\n' "$i"; done > "$w/twenty.txt"
+d="$ETHIEL_TEST_HUB/dataset/$HF_INPUT_REPO/$DATA_REVISION"
+./scripts/stage-matrix-data.sh pretrain "$w/tokenizer.ethtok" "$w/twenty.txt" examples/pretrain-val.txt "$w/test.txt" 64 20 "$d" >/dev/null
+"${h[@]}" plan | grep -Fx 'matrix=[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]'
+for i in {0..19}; do WORKER="$i" "${h[@]}" worker >/dev/null; done
+"${h[@]}" finish | grep -Fx 'next_round=0'
+p="$ETHIEL_TEST_HUB/model/$HF_REPO_ID/main/runs/$SERIES/pretrain/published"
+shards=("$p"/model-*-of-00020.safetensors)
+(( ${#shards[@]} == 20 ))
+[[ ! -e "$p/global.ethckpt" ]]
+"${h[@]}" test
+printf '20-owner indexed model publication passed\n'

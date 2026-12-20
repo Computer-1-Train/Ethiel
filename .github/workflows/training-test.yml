@@ -1,0 +1,47 @@
+name: Test published model
+on:
+  workflow_dispatch:
+    inputs:
+      series:
+        description: Published training series name
+        required: true
+        type: string
+      phase:
+        description: Published model to evaluate
+        type: choice
+        required: true
+        options: [pretrain, sft]
+      dataset_revision:
+        description: Same immutable dataset commit SHA used to train the phase
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  held-out:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      SERIES: ${{ inputs.series }}
+      PHASE: ${{ inputs.phase }}
+      DATA_REVISION: ${{ inputs.dataset_revision }}
+      HF_INPUT_REPO: ${{ vars.HF_INPUT_REPO }}
+      HF_STATE_REPO: ${{ vars.HF_REPO_ID || vars.HF_STATE_REPO }}
+      HF_STATE_BRANCH: ${{ vars.HF_STATE_BRANCH || 'main' }}
+      OMP_NUM_THREADS: '4'
+      OPENBLAS_NUM_THREADS: '4'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libopenblas-dev
+          make -j4 BLAS=1
+          npm ci --ignore-scripts --prefix scripts/hub
+      - run: node scripts/hub/orchestrate.mjs test
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}

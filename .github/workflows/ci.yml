@@ -16,3 +16,13 @@ jobs:
         run: make -j2 test
       - if: matrix.kernel == 'openblas'
         run: make -j2 test BLAS=1
+  matrix-protocol:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: make -j2
+      - run: npm ci --ignore-scripts --prefix scripts/hub
+      - run: bash tests/actions.sh

@@ -1,5 +1,6 @@
-#include "training.hpp"
+#include "safetensors.hpp"
 #include <iostream>
+#include <chrono>
 using namespace eth;
 namespace {
 void close(double a,double b,double tol,const std::string& test) {
@@ -72,6 +73,58 @@ void causal_cache() {
     bool rejected=false; try { model.infer({31},long_cache); } catch(const std::runtime_error&) { rejected=true; }
     check(rejected,"context overflow must fail");
 }
+void partitions() {
+    Tokenizer tok; const auto c=tiny(); Model initial(c,9);
+    auto dir=std::filesystem::temp_directory_path()/("ethiel-partitions-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    check(std::filesystem::create_directory(dir),"cannot create partition test directory");
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code ec; std::filesystem::remove_all(path,ec); } } clean{dir};
+    const auto base=(dir/"base.ethckpt").string(), wrong=(dir/"wrong.ethckpt").string();
+    const auto manifest=(dir/"input.txt").string(), out=(dir/"out.ethckpt").string();
+    State seed{Phase::pretrain,{},0,0}; seed.plan.steps=2; seed.plan.warmup=0;
+    save_checkpoint(base,initial,tok,seed,false);
+    Model other(c,12); save_checkpoint(wrong,other,tok,seed,false);
+    const auto owners=tensor_owners(initial,2); const auto original=initial.params();
+    std::vector<F> expected(original.size()); std::vector<std::string> files;
+    for(U worker=0;worker<2;++worker) {
+        auto a=load_checkpoint(base,tok); const Partition p{worker,2,1,a.fingerprint};
+        freeze_except(*a.model,p);
+        Sample sample{{bos,25+worker,50+worker,eos},{0,1,1,1}};
+        State state=seed; state.dataset=worker+1;
+        auto train_step=[&](Model& m,U step) {m.zero_grad(); m.loss(sample,true,1.f/3); update(m,state.plan,step);};
+        train_step(*a.model,1); state.step=1;
+        const auto paused=(dir/"paused.ethpart").string();
+        save_partition(paused,*a.model,tok,state,p,true);
+        auto b=load_checkpoint(base,tok); freeze_except(*b.model,p);
+        check(restore_partition(paused,*b.model,tok,state,p).step==1,"partition restore step");
+        train_step(*a.model,2); train_step(*b.model,2); state.step=2;
+        auto aparams=a.model->params(), bparams=b.model->params(); bool updated=false;
+        for(size_t i=0;i<original.size();++i) {
+            check(aparams[i]->w==bparams[i]->w,"partition resume must be exact");
+            if(owners[i]==worker) { expected[i]=bparams[i]->w; updated|=expected[i]!=original[i]->w; }
+            else check(bparams[i]->w==original[i]->w && bparams[i]->m.empty() && bparams[i]->g.empty(),"worker touched a frozen tensor");
+        }
+        check(updated,"partition did not optimize any owned tensors");
+        files.push_back((dir/(std::to_string(worker)+".ethpart")).string());
+        save_partition(files.back(),*b.model,tok,state,p,false);
+        check(!inspect_partition(files.back(),tok).optimizer && std::filesystem::file_size(files.back())<c.parameter_count()*4,
+              "completed worker must store only owned weights");
+    }
+    auto assemble=[&](const std::string& input,U round) {
+        auto a=load_checkpoint(input,tok); assemble_partitions(manifest,out,a,tok,Phase::pretrain,2,round,2);
+    };
+    auto require_rejected=[&](const std::string& input,U round) {
+        bool rejected=false;
+        try { assemble(input,round); } catch(const std::runtime_error&) { rejected=true; }
+        check(rejected && !std::filesystem::exists(out),"invalid assembly should not publish any file");
+    };
+    { std::ofstream f(manifest); f<<files[0]<<'\n'; } require_rejected(base,1);
+    { std::ofstream f(manifest); f<<files[1]<<'\n'<<files[1]<<'\n'; } require_rejected(base,1);
+    { std::ofstream f(manifest); f<<files[1]<<'\n'<<files[0]<<'\n'; } require_rejected(base,2); require_rejected(wrong,1);
+    assemble(base,1);
+    auto result=load_checkpoint(out,tok); auto combined=result.model->params();
+    check(result.state.step==2 && !result.optimizer && !result.state.dataset,"assembled checkpoint metadata");
+    for(size_t i=0;i<combined.size();++i) check(combined[i]->w==expected[i],"assembly did not preserve owner tensor exactly");
+}
 void dense_reference() {
     // A single attention-only block, with 2 Q heads sharing 1 KV head. Independently
     // calculate dense causal softmax and the full output for these known weights.
@@ -100,6 +153,6 @@ void dense_reference() {
 }
 }
 int main() {
-    try { tokenizer_and_mask(); gradient(); causal_cache(); dense_reference(); std::cout<<"unit tests passed\n"; }
+    try { tokenizer_and_mask(); gradient(); causal_cache(); dense_reference(); partitions(); std::cout<<"unit tests passed\n"; }
     catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
 }
