@@ -1,0 +1,96 @@
+name: Hello 20 workers and resume
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'arena/**'
+    paths:
+      - '.github/workflows/hello-matrix.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  hello:
+    name: Hello worker ${{ matrix.worker }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        worker: ['00', '01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19']
+    env:
+      WORKER: ${{ matrix.worker }}
+    steps:
+      - name: Say hello and keep a short overlap window
+        run: |
+          printf 'Hello world from worker %s on %s at %s\n' "$WORKER" "$RUNNER_NAME" "$(date -u +%FT%TZ)"
+          sleep 15
+      - name: Simulate the time limit and checkpoint worker 00
+        if: matrix.worker == '00'
+        run: |
+          mkdir checkpoint
+          status=0
+          timeout 3s bash -e -c '
+            printf "run_id=%s\nworker=%s\nstep=1\n" "$GITHUB_RUN_ID" "$WORKER" > checkpoint/state.tmp
+            mv checkpoint/state.tmp checkpoint/state
+            echo "Step 1 complete. Simulating a long step 2."
+            sleep 30
+          ' || status=$?
+          test "$status" -eq 124
+          test -s checkpoint/state
+          printf 'Simulated timeout (exit %s). Worker %s saved step 1 for handoff.\n' "$status" "$WORKER"
+      - name: Upload the simulated checkpoint
+        if: matrix.worker == '00'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hello-checkpoint-00
+          path: checkpoint/state
+          if-no-files-found: error
+          retention-days: 1
+
+  dispatch:
+    name: Dispatch only the timed-out worker
+    needs: hello
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: hello-checkpoint-00
+          path: checkpoint
+      - name: Verify the checkpoint and emit the resume matrix
+        id: select
+        run: |
+          grep -Fx "run_id=$GITHUB_RUN_ID" checkpoint/state
+          grep -Fx 'worker=00' checkpoint/state
+          grep -Fx 'step=1' checkpoint/state
+          echo 'matrix=["00"]' >> "$GITHUB_OUTPUT"
+          echo 'Dispatching a fresh job for worker 00 only.'
+          echo 'Worker 00 reached the simulated time limit. The dispatcher scheduled one fresh resume job.' >> "$GITHUB_STEP_SUMMARY"
+
+  resume:
+    name: Resume worker ${{ matrix.worker }} on a new runner
+    needs: dispatch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        worker: ${{ fromJSON(needs.dispatch.outputs.matrix) }}
+    env:
+      WORKER: ${{ matrix.worker }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: hello-checkpoint-${{ matrix.worker }}
+          path: checkpoint
+      - name: Restore step 1 and complete step 2
+        run: |
+          grep -Fx "run_id=$GITHUB_RUN_ID" checkpoint/state
+          grep -Fx "worker=$WORKER" checkpoint/state
+          grep -Fx 'step=1' checkpoint/state
+          printf 'Worker %s restored step 1 and completed step 2 on %s.\n' "$WORKER" "$RUNNER_NAME" | tee -a "$GITHUB_STEP_SUMMARY"
