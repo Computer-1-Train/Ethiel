@@ -12,9 +12,17 @@ struct Plan {
     static Plan load(std::istream&);
 };
 struct State { Phase phase; Plan plan; U step=0; uint64_t dataset=0; };
-struct Loaded { std::unique_ptr<Model> model; State state; bool optimizer; };
+struct Loaded { std::unique_ptr<Model> model; State state; bool optimizer; uint64_t fingerprint=0; };
 Loaded load_checkpoint(const std::string&,const Tokenizer&,bool load_optimizer=false);
 void save_checkpoint(const std::string&,Model&,const Tokenizer&,const State&,bool optimizer);
+struct Partition { U index=0,count=0,round=0; uint64_t base=0; };
+struct PartitionState { Partition partition; State state; bool optimizer; };
+std::vector<U> tensor_owners(Model&,U count);
+void freeze_except(Model&,const Partition&);
+void save_partition(const std::string&,Model&,const Tokenizer&,const State&,const Partition&,bool);
+PartitionState inspect_partition(const std::string&,const Tokenizer&);
+State restore_partition(const std::string&,Model&,const Tokenizer&,const State&,const Partition&);
+void assemble_partitions(const std::string& manifest,const std::string& out,Loaded& base,const Tokenizer&,Phase,U count,U round,U step);
 double update(Model&,const Plan&,U step);
 class Order {
     std::vector<size_t> order;

@@ -58,7 +58,7 @@ size_t Config::parameter_count() const {
 size_t Model::parameter_count() const {
     return c.parameter_count();
 }
-void Model::zero_grad() { for(auto* p:params()) p->g.assign(p->w.size(),0); }
+void Model::zero_grad() { for(auto* p:params()) if(p->trainable) p->g.assign(p->w.size(),0); }
 size_t Sample::targets() const {
     return mask.size()<2?0:std::count(mask.begin()+1,mask.end(),uint8_t(1));
 }
@@ -82,7 +82,7 @@ static F linear(const F& x,const Param& w,U t,U in,U out) {
 static void linear_back(const float* x,Param& w,const F& dy,float* dx,U t,U in,U out) {
 #ifdef ETHIEL_BLAS
     cblas_sgemm(CblasRowMajor,CblasNoTrans,CblasNoTrans,t,in,out,1,dy.data(),out,w.w.data(),in,1,dx,in);
-    cblas_sgemm(CblasRowMajor,CblasTrans,CblasNoTrans,out,in,t,1,dy.data(),out,x,in,1,w.g.data(),in);
+    if(w.trainable) cblas_sgemm(CblasRowMajor,CblasTrans,CblasNoTrans,out,in,t,1,dy.data(),out,x,in,1,w.g.data(),in);
 #else
     #pragma omp parallel for if(uint64_t(t)*in*out>=262144) schedule(static)
     for(U r=0;r<t;++r) for(U j=0;j<out;++j) {
@@ -90,6 +90,7 @@ static void linear_back(const float* x,Param& w,const F& dy,float* dx,U t,U in,U
         #pragma omp simd
         for(U i=0;i<in;++i) dx[size_t(r)*in+i]+=d*w.w[size_t(j)*in+i];
     }
+    if(!w.trainable) return;
     #pragma omp parallel for if(uint64_t(t)*in*out>=262144) schedule(static)
     for(U j=0;j<out;++j) for(U r=0;r<t;++r) {
         const float d=dy[size_t(r)*out+j];
@@ -118,6 +119,7 @@ static void rms_back(const F& x,Param& w,const F& inv,const F& dy,F& dx,U t,U d)
         float z=inv[r], correction=s*z*z/d;
         for(U i=0;i<d;++i) dx[at+i]+=z*(dy[at+i]*w.w[i]-x[at+i]*correction);
     }
+    if(!w.trainable) return;
     // Compute per-channel parameter gradients without parallel writes to the same scalar.
     constexpr U tile=64;
     #pragma omp parallel for if(uint64_t(t)*d>=65536) schedule(static)
@@ -266,7 +268,7 @@ F Model::infer(const Tokens& tokens,Cache& cache) {
 double Model::loss(const Sample& s,bool backward,float grad_scale) {
     check(s.tokens.size()==s.mask.size() && s.tokens.size()>=2 && s.tokens.size()-1<=c.context,"invalid training sequence length");
     check(!s.mask[0] && std::all_of(s.mask.begin(),s.mask.end(),[](uint8_t m){return m<=1;}) && s.targets(),"invalid training mask");
-    if(backward) check(std::isfinite(grad_scale) && grad_scale>0 && embed.g.size()==embed.w.size(),"initialize gradients before backward");
+    if(backward) check(std::isfinite(grad_scale) && grad_scale>0 && (!embed.trainable || embed.g.size()==embed.w.size()),"initialize gradients before backward");
     U t=s.tokens.size()-1, d=c.dim;
     check(s.tokens.back()<c.vocab,"target outside vocabulary");
     F x=embed_rows(c,embed,s.tokens,t),inv; Rope rope(c,t,0);
@@ -311,7 +313,7 @@ double Model::loss(const Sample& s,bool backward,float grad_scale) {
             Work w; block_forward(c,blocks[i],boundaries[i],t,0,rope,w,nullptr);
             dx=block_backward(c,blocks[i],boundaries[i],dx,t,rope,w);
         }
-        for(U r=0;r<t;++r) for(U j=0;j<d;++j) embed.g[size_t(s.tokens[r])*d+j]+=dx[size_t(r)*d+j];
+        if(embed.trainable) for(U r=0;r<t;++r) for(U j=0;j<d;++j) embed.g[size_t(s.tokens[r])*d+j]+=dx[size_t(r)*d+j];
     }
     return total;
 }

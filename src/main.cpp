@@ -1,6 +1,8 @@
 #include "safetensors.hpp"
 #include <iostream>
 #include <iomanip>
+#include <chrono>
+#include <sstream>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -12,15 +14,20 @@ void usage() {
 Usage: ethiel COMMAND [--key value ...]
   tokenizer --input text.txt --out tokenizer.ethtok [--vocab 512 --max-bytes 1048576 --min-count 2]
   prepare --phase pretrain|sft --tokenizer FILE --input FILE --out FILE [--context 100000]
-  pretrain --tokenizer FILE --data FILE --config FILE --out FILE [training controls]
+  pretrain --tokenizer FILE --data FILE --config FILE --out FILE [--from WEIGHTS] [training controls]
   finetune --tokenizer FILE --data FILE --from FILE --config FILE --out FILE [training controls]
   resume --tokenizer FILE --data FILE --from FILE --out FILE [training controls]
   eval --tokenizer FILE --data FILE --checkpoint FILE [--limit N]
-  export --tokenizer FILE --checkpoint FILE --out FILE[.safetensors]
+  export --tokenizer FILE --checkpoint FILE --out FILE [.safetensors or .safetensors.index.json] [--shard-mib N | --shard-count N]
   inspect --tokenizer FILE --checkpoint FILE
+  dataset-info --tokenizer FILE --data FILE
+  init --tokenizer FILE --config FILE --out FILE
+  partition-info --tokenizer FILE --checkpoint FILE
+  assemble --tokenizer FILE --base FILE --manifest FILE --phase PHASE --parts N --round N --step N --out FILE
+Partition training: --from BASE --parts N --part N --round N [--recover FILE]
   generate --tokenizer FILE --checkpoint FILE --prompt TEXT [sampling controls]
   chat --tokenizer FILE --checkpoint FILE [--prompt TEXT --system TEXT] [sampling controls]
-Training controls: --val FILE --until STEP --save-every N --eval-every N --eval-limit N --log-every N
+Training controls: --val FILE --until STEP --save-every N --eval-every N --eval-limit N --log-every N --seconds N --seed-offset N
 Sampling controls: --max-new N --temperature F --top-k N --top-p F --seed N --prefill N
 Any command: --threads N (OpenMP; see README for configurations and formats)
 )";
@@ -65,28 +72,58 @@ void report(const Metrics& m,U step=0) {
 }
 void train(const std::string& cmd,Fields& f,const Tokenizer& tok,const std::string& tok_path) {
     const auto data_path=required(f,"data"), out=required(f,"out"), val=take(f,"val");
-    const auto from=cmd=="pretrain"?std::string{}:required(f,"from");
+    const auto from=cmd=="pretrain"?take(f,"from"):required(f,"from");
     const auto cfg=cmd=="resume"?std::string{}:required(f,"config");
     const auto until=number(take(f,"until","0")), saves=number(take(f,"save_every","100"));
     const auto evals=number(take(f,"eval_every","100")), limit=number(take(f,"eval_limit","0"));
-    const auto logs=number(take(f,"log_every","1")); unused(f);
+    const auto logs=number(take(f,"log_every","1"));
+    const auto seconds=number(take(f,"seconds","0")), offset=number(take(f,"seed_offset","0"));
+    const bool partitioned=f.contains("parts");
+    Partition partition; std::string recovery;
+    if(partitioned) {
+        partition={number(required(f,"part")),number(required(f,"parts")),number(required(f,"round")),0};
+        recovery=take(f,"recover");
+        check(partition.count>=2 && cmd!="resume" && !from.empty() && val.empty(),"partition training needs a common base and separate validation");
+    }
+    unused(f);
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(seconds);
     for(const auto& file:{data_path,tok_path,val,cfg}) distinct(out,file);
-    if(cmd=="finetune") distinct(out,from);
+    if(cmd!="resume") distinct(out,from);
     Dataset data(data_path,tok);
     State s{cmd=="pretrain"?Phase::pretrain:Phase::sft,{},0,data.identity}; std::unique_ptr<Model> model;
+    auto source=[&] {
+        auto loaded=partitioned?load_checkpoint(from,tok):load_weights(from,tok);
+        if(partitioned) {
+            check(!loaded.optimizer,"parameter partitions must start from canonical weights");
+            partition.base=loaded.fingerprint;
+        }
+        return loaded;
+    };
     if(cmd=="resume") {
+        check(!offset,"cannot change seed when resuming a worker");
         auto loaded=load_checkpoint(from,tok,true); model=std::move(loaded.model); s=loaded.state;
         check(s.dataset==data.identity,"resume dataset differs from the original training dataset");
     } else {
         auto settings=config_file(cfg);
         if(cmd=="pretrain") {
             auto c=Config::parse(settings); c.vocab=tok.vocab(); s.plan=Plan::parse(settings); unused(settings);
-            model=std::make_unique<Model>(c,s.plan.seed);
+            s.plan.seed+=offset;
+            if(from.empty()) model=std::make_unique<Model>(c,s.plan.seed);
+            else {
+                auto loaded=source();
+                check(loaded.state.phase==Phase::pretrain && architecture_equal(c,loaded.model->c),"warm-start architecture or phase mismatch");
+                model=std::move(loaded.model);
+            }
         } else {
             s.plan=Plan::parse(settings); unused(settings);
-            auto loaded=load_weights(from,tok); check(loaded.state.phase==Phase::pretrain,"finetune expects pretrained weights; use resume for interrupted SFT");
+            s.plan.seed+=offset;
+            auto loaded=source();
             model=std::move(loaded.model);
         }
+    }
+    if(partitioned) {
+        freeze_except(*model,partition);
+        if(!recovery.empty()) s=restore_partition(recovery,*model,tok,s,partition);
     }
     check(data.phase==s.phase && data.context<=model->c.context,"training dataset phase or context does not match the model run");
     std::unique_ptr<Dataset> valid;
@@ -110,8 +147,13 @@ void train(const std::string& cmd,Fields& f,const Tokenizer& tok,const std::stri
         if(logs && (step%logs==0 || step==stop))
             std::cout<<std::setprecision(9)<<"train step="<<step<<" targets="<<count<<" nll="<<loss/count
                      <<" lr="<<s.plan.rate(step)<<" grad_norm="<<g<<'\n'<<std::flush;
-        if(step==stop || (saves && step%saves==0)) save_checkpoint(out,*model,tok,s,true);
+        const bool timed=seconds && std::chrono::steady_clock::now()>=deadline;
+        if(timed || step==stop || (saves && step%saves==0)) {
+            if(partitioned) save_partition(out,*model,tok,s,partition,step<s.plan.steps);
+            else save_checkpoint(out,*model,tok,s,true);
+        }
         if(valid && (step==stop || (evals && step%evals==0))) report(evaluate(*model,*valid,limit),step);
+        if(timed && step<stop) { std::cout<<"handoff step="<<step<<'\n'; break; }
     }
     std::cout<<"checkpoint: "<<out<<'\n';
 }
@@ -173,7 +215,7 @@ int main(int argc,char** argv) {
         if(argc<2 || std::string(argv[1])=="--help") { usage(); return 0; }
         std::string cmd=argv[1];
         check(cmd=="tokenizer" || cmd=="prepare" || cmd=="pretrain" || cmd=="finetune" || cmd=="resume" ||
-              cmd=="eval" || cmd=="export" || cmd=="inspect" || cmd=="generate" || cmd=="chat","unknown command: "+cmd);
+              cmd=="init" || cmd=="assemble" || cmd=="partition-info" || cmd=="dataset-info" || cmd=="eval" || cmd=="export" || cmd=="inspect" || cmd=="generate" || cmd=="chat","unknown command: "+cmd);
         auto f=cli(argc,argv); U threads=number(take(f,"threads","0"));
 #ifdef _OPENMP
         if(threads) { check(threads<=1024,"too many CPU threads"); omp_set_dynamic(0); omp_set_num_threads(threads); }
@@ -192,6 +234,23 @@ int main(int argc,char** argv) {
             auto context=number(take(f,"context","100000")); unused(f); distinct(out,tok_path); distinct(out,source);
             prepare(source,out,tok,phase,context); Dataset data(out,tok);
             std::cout<<"dataset: "<<out<<" records="<<data.size()<<" targets="<<data.supervised<<'\n';
+        } else if(cmd=="init") {
+            auto path=required(f,"config"),out=required(f,"out"); unused(f); distinct(out,path); distinct(out,tok_path);
+            auto cfg=config_file(path); auto c=Config::parse(cfg); c.vocab=tok.vocab(); auto plan=Plan::parse(cfg); unused(cfg);
+            Model model(c,plan.seed); save_checkpoint(out,model,tok,{Phase::pretrain,plan,0,0},false);
+        } else if(cmd=="partition-info") {
+            auto path=required(f,"checkpoint"); unused(f); auto p=inspect_partition(path,tok);
+            std::cout<<"phase="<<name(p.state.phase)<<" step="<<p.state.step<<" optimizer="<<p.optimizer
+                <<" round="<<p.partition.round<<" part="<<p.partition.index<<" parts="<<p.partition.count
+                <<" dataset="<<p.state.dataset<<" base="<<p.partition.base<<'\n';
+        } else if(cmd=="assemble") {
+            auto manifest=required(f,"manifest"),out=required(f,"out"),path=required(f,"base");
+            auto phase=phase_of(required(f,"phase")); U parts=number(required(f,"parts")),round=number(required(f,"round")),step=number(required(f,"step"));
+            unused(f); distinct(out,manifest); distinct(out,tok_path); distinct(out,path);
+            auto base=load_checkpoint(path,tok); assemble_partitions(manifest,out,base,tok,phase,parts,round,step);
+        } else if(cmd=="dataset-info") {
+            auto path=required(f,"data"); unused(f); Dataset data(path,tok);
+            std::cout<<"phase="<<name(data.phase)<<" records="<<data.size()<<" targets="<<data.supervised<<" identity="<<data.identity<<'\n';
         } else if(cmd=="pretrain" || cmd=="finetune" || cmd=="resume") train(cmd,f,tok,tok_path);
         else if(cmd=="generate" || cmd=="chat") inference(cmd,f,tok);
         else {
@@ -200,15 +259,17 @@ int main(int argc,char** argv) {
                 auto data_path=required(f,"data"); auto limit=number(take(f,"limit","0")); unused(f);
                 Dataset data(data_path,tok); auto l=load_weights(path,tok); report(evaluate(*l.model,data,limit),l.state.step);
             } else if(cmd=="export") {
-                auto out=required(f,"out"); unused(f); distinct(out,path); distinct(out,tok_path);
+                auto out=required(f,"out"); U shard=number(take(f,"shard_mib","0")), count=number(take(f,"shard_count","0")); unused(f);
+                check(!(shard && count) && (!(shard || count) || out.ends_with(".safetensors.index.json")),"choose one shard option with indexed export"); distinct(out,path); distinct(out,tok_path);
                 auto l=load_weights(path,tok);
-                if(std::filesystem::path(out).extension()==".safetensors") save_safetensors(out,*l.model,tok,l.state);
+                if(out.ends_with(".safetensors.index.json")) save_indexed(out,*l.model,tok,l.state,uint64_t(shard?shard:512)*1048576,count);
+                else if(std::filesystem::path(out).extension()==".safetensors") save_safetensors(out,*l.model,tok,l.state);
                 else save_checkpoint(out,*l.model,tok,l.state,false);
                 std::cout<<"weights: "<<out<<'\n';
             } else {
                 unused(f); auto l=load_weights(path,tok); const auto& c=l.model->c;
                 std::cout<<"phase="<<name(l.state.phase)<<" step="<<l.state.step<<" optimizer="<<l.optimizer
-                    <<" parameters="<<l.model->parameter_count()<<" context="<<c.context<<" vocab="<<c.vocab
+                    <<" dataset="<<l.state.dataset<<" parameters="<<l.model->parameter_count()<<" context="<<c.context<<" vocab="<<c.vocab
                     <<" dim="<<c.dim<<" hidden="<<c.hidden<<" layers="<<c.layers<<" heads="<<c.heads
                     <<" kv_heads="<<c.kv_heads<<" theta="<<c.theta<<" eps="<<c.eps<<" init_std="<<c.init_std<<'\n';
             }

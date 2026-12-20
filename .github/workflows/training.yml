@@ -1,0 +1,163 @@
+name: Matrix training
+on:
+  workflow_dispatch:
+    inputs:
+      series:
+        description: Unique training series name (reuse for SFT)
+        required: true
+        type: string
+      phase:
+        description: Training objective
+        type: choice
+        required: true
+        options: [pretrain, sft]
+      dataset_revision:
+        description: Immutable 40-character Hugging Face dataset commit SHA
+        required: true
+        type: string
+      workers:
+        description: Number of prepared data partitions (default 20)
+        type: number
+        default: 20
+      rounds:
+        description: Number of parameter synchronization rounds for this phase
+        type: number
+        default: 4
+      max_windows:
+        description: Maximum workflow windows per round
+        type: number
+        default: 8
+      round:
+        description: Start at 1; automatically incremented on dispatch
+        type: number
+        default: 1
+      window:
+        description: Start at 1; automatically incremented on handoff
+        type: number
+        default: 1
+      source_sha:
+        description: Leave blank on first dispatch; populated on continuation
+        type: string
+        required: false
+
+concurrency:
+  group: ethiel-training-${{ inputs.series }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  SERIES: ${{ inputs.series }}
+  PHASE: ${{ inputs.phase }}
+  DATA_REVISION: ${{ inputs.dataset_revision }}
+  WORKERS: ${{ inputs.workers }}
+  ROUNDS: ${{ inputs.rounds }}
+  MAX_WINDOWS: ${{ inputs.max_windows }}
+  ROUND: ${{ inputs.round }}
+  WINDOW: ${{ inputs.window }}
+  SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+  HF_INPUT_REPO: ${{ vars.HF_INPUT_REPO }}
+  HF_STATE_REPO: ${{ vars.HF_REPO_ID || vars.HF_STATE_REPO }}
+  HF_STATE_BRANCH: ${{ vars.HF_STATE_BRANCH || 'main' }}
+  OMP_NUM_THREADS: '4'
+  OPENBLAS_NUM_THREADS: '4'
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_work: ${{ steps.plan.outputs.has_work }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts --prefix scripts/hub
+      - run: make -j4
+      - id: plan
+        run: node scripts/hub/orchestrate.mjs plan
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+
+  train:
+    needs: plan
+    if: needs.plan.outputs.has_work == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        worker: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build CPU trainer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libopenblas-dev
+          make -j4 BLAS=1
+          npm ci --ignore-scripts --prefix scripts/hub
+      - name: Train data shard and publish recovery state
+        run: node scripts/hub/orchestrate.mjs worker
+        env:
+          WORKER: ${{ matrix.worker }}
+          TRAIN_SECONDS: '17100'
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+
+  consolidate:
+    needs: [plan, train]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.train.result == 'success' || needs.train.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      next_round: ${{ steps.finish.outputs.next_round }}
+      next_window: ${{ steps.finish.outputs.next_window }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libopenblas-dev
+          make -j4 BLAS=1
+          npm ci --ignore-scripts --prefix scripts/hub
+      - id: finish
+        run: node scripts/hub/orchestrate.mjs finish
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+
+  dispatch:
+    needs: consolidate
+    if: needs.consolidate.result == 'success' && needs.consolidate.outputs.next_round != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REF_NAME: ${{ github.ref_name }}
+      GH_REPO: ${{ github.repository }}
+      NEXT_ROUND: ${{ needs.consolidate.outputs.next_round }}
+      NEXT_WINDOW: ${{ needs.consolidate.outputs.next_window }}
+    steps:
+      - run: |
+          gh workflow run training.yml --ref "$REF_NAME" \
+            -f series="$SERIES" -f phase="$PHASE" -f dataset_revision="$DATA_REVISION" \
+            -f workers="$WORKERS" -f rounds="$ROUNDS" -f max_windows="$MAX_WINDOWS" \
+            -f round="$NEXT_ROUND" -f window="$NEXT_WINDOW" -f source_sha="$SOURCE_SHA"

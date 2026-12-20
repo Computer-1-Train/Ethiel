@@ -10,7 +10,7 @@ struct Config {
     static Config load(std::istream&);
     static Config parse(Fields&);
 };
-struct Param { F w, g, m, v; bool decay; Param(size_t n,bool d=true):w(n),decay(d) {} };
+struct Param { F w, g, m, v; bool decay, trainable=true; Param(size_t n,bool d=true):w(n),decay(d) {} };
 struct Block {
     Param n1,q,k,v,o,n2,gate,up,down;
     explicit Block(const Config&);

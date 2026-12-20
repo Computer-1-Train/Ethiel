@@ -2,6 +2,8 @@
 #include <array>
 #include <bit>
 #include <charconv>
+#include <sstream>
+#include <iomanip>
 
 namespace eth {
 namespace {
@@ -87,7 +89,7 @@ public:
     }
     uint64_t integer() {
         whitespace(); const char* start=s.data()+pos;
-        uint64_t v; auto [end,ec]=std::from_chars(start,s.data()+s.size(),v);
+        uint64_t v=0; auto [end,ec]=std::from_chars(start,s.data()+s.size(),v);
         check(ec==std::errc{} && (end-start<2 || *start!='0'),"invalid Safetensors header integer");
         pos=end-s.data(); return v;
     }
@@ -109,10 +111,10 @@ public:
 struct Descriptor { std::string dtype; std::vector<uint64_t> shape,offsets; };
 constexpr uint64_t header_limit=1024*1024;
 }
-void save_safetensors(const std::string& path,Model& m,const Tokenizer& tok,const State& state) {
-    auto list=tensors(m); uint64_t offset=0;
+static void write_shard(const std::string& path,const std::vector<Tensor>& list,const Fields& meta) {
+    uint64_t offset=0;
     std::string h="{\"__metadata__\":{";
-    for(const auto& [k,v]:metadata(m.c,tok,state)) h+='"'+k+"\":\""+v+"\",";
+    for(const auto& [k,v]:meta) h+='"'+k+"\":\""+v+"\",";
     h.back()='}';
     for(const auto& t:list) {
         uint64_t end=offset+mul(t.param->w.size(),4);
@@ -129,12 +131,11 @@ void save_safetensors(const std::string& path,Model& m,const Tokenizer& tok,cons
         for(const auto& t:list) float_tensor(o,t.param->w);
     });
 }
-Loaded load_safetensors(const std::string& path,const Tokenizer& tok) {
-    auto in=input(path); auto n=get(in,8);
+static void read_header(std::istream& in,Fields& meta,std::map<std::string,Descriptor>& descriptors) { auto n=get(in,8);
     check(n>0 && n<=header_limit,"invalid Ethiel Safetensors header size");
     std::string h(n,'\0'); read_bytes(in,h.data(),h.size());
     check(h.front()=='{',"invalid Safetensors header");
-    Fields meta; bool have_meta=false; std::map<std::string,Descriptor> descriptors;
+    bool have_meta=false;
     Json parser(h);
     parser.object([&](const std::string& key) {
         if(key=="__metadata__") {
@@ -153,18 +154,22 @@ Loaded load_safetensors(const std::string& path,const Tokenizer& tok) {
         }
     });
     parser.finish();
+}
+static std::pair<Config,State> parse_meta(Fields meta,const Tokenizer& tok) {
     check(take(meta,"ethiel_format")=="1" && take(meta,"rope_layout")=="interleaved" && take(meta,"tied_embeddings")=="true",
           "expected native Ethiel Safetensors weights");
     check(take(meta,"tokenizer_fingerprint")==std::to_string(tok.identity()),"Safetensors tokenizer mismatch");
     Config c=Config::parse(meta); c.vocab=number(take(meta,"vocab")); c.validate();
     check(c.vocab==tok.vocab(),"Safetensors vocabulary mismatch");
     State s{phase_of(take(meta,"phase")),{},number(take(meta,"step")),0};
-    check(s.step>0,"invalid Safetensors training step"); s.plan.steps=std::max(s.plan.steps,s.step);
+    s.plan.steps=std::max(s.plan.steps,s.step);
     unused(meta);
-    uint64_t bytes=mul(c.parameter_count(),4);
+    return {c,s};
+}
+static void read_payload(std::istream& in,const std::map<std::string,Descriptor>& descriptors,const std::vector<Tensor>& expected) {
     const auto payload=in.tellg(); in.seekg(0,std::ios::end); auto end=in.tellg();
-    check(end>=payload && uint64_t(end-payload)==bytes,"Safetensors payload size mismatch");
-    auto m=std::make_unique<Model>(c,0,false); auto expected=tensors(*m);
+    check(end>=payload,"Safetensors payload size mismatch");
+    uint64_t bytes=uint64_t(end-payload);
     check(descriptors.size()==expected.size(),"Safetensors tensor count mismatch");
     // Verify all shapes and that the byte ranges partition the entire payload exactly.
     std::map<uint64_t,Param*> ordered;
@@ -172,7 +177,7 @@ Loaded load_safetensors(const std::string& path,const Tokenizer& tok) {
         auto it=descriptors.find(t.name);
         check(it!=descriptors.end() && it->second.shape==t.shape,"invalid Safetensors shape or missing tensor: "+t.name);
         const auto& off=it->second.offsets;
-        check(off[0]<=off[1] && off[1]<=bytes && off[1]-off[0]==mul(t.param->w.size(),4),"invalid Safetensors offsets");
+        check(off[0]<=off[1] && off[1]<=bytes && off[1]-off[0]==mul(t.param->w.size(),4),"Safetensors payload size mismatch or invalid offsets");
         check(ordered.emplace(off[0],t.param).second,"overlapping Safetensors tensors");
     }
     uint64_t cursor=0;
@@ -180,10 +185,98 @@ Loaded load_safetensors(const std::string& path,const Tokenizer& tok) {
     check(cursor==bytes,"unindexed Safetensors payload bytes");
     in.seekg(payload);
     for(auto [off,p]:ordered) float_tensor(in,p->w);
+}
+void save_safetensors(const std::string& path,Model& m,const Tokenizer& tok,const State& s) {
+    write_shard(path,tensors(m),metadata(m.c,tok,s));
+}
+void save_indexed(const std::string& path,Model& m,const Tokenizer& tok,const State& s,uint64_t limit,U count) {
+    check(limit>0,"shard size must be positive");
+    namespace fs=std::filesystem;
+    const auto directory=fs::path(path).parent_path();
+    auto shard_name=[](size_t shard,size_t count) {
+        std::ostringstream name;
+        name<<"model-"<<std::setfill('0')<<std::setw(5)<<shard<<"-of-"<<std::setw(5)<<count<<".safetensors";
+        return name.str();
+    };
+    std::vector<std::vector<Tensor>> shards(1);
+    uint64_t cursor=0;
+    auto list=tensors(m);
+    if(count) {
+        auto owners=tensor_owners(m,count); shards.resize(count);
+        auto params=m.params();
+        check(params.size()==list.size(),"tensor registry differs from solver partition layout");
+        for(size_t i=0;i<list.size();++i) check(list[i].param==params[i],"tensor registry order differs from solver partition layout");
+        for(size_t i=0;i<list.size();++i) shards[owners[i]].push_back(std::move(list[i]));
+    } else for(auto& t:list) {
+        uint64_t bytes=mul(t.param->w.size(),4);
+        // Tensors are indivisible; a tensor larger than the target gets a file to itself.
+        if(cursor && (cursor>=limit || bytes>limit-cursor)) { shards.emplace_back(); cursor=0; }
+        shards.back().push_back(std::move(t)); cursor+=bytes;
+    }
+    check(!fs::exists(path),"indexed export requires a fresh output directory or unused index/shard filenames");
+    for(size_t i=1;i<=shards.size();++i)
+        check(!fs::exists(directory/shard_name(i,shards.size())),"indexed export would overwrite a shard");
+    Fields meta=metadata(m.c,tok,s);
+    std::string index="{\"metadata\":{\"total_size\":"+std::to_string(mul(m.parameter_count(),4))+"},\"weight_map\":{";
+    for(size_t i=0;i<shards.size();++i) {
+        std::string file=shard_name(i+1,shards.size());
+        write_shard((directory/file).string(),shards[i],meta);
+        for(const auto& t:shards[i]) index+='"'+t.name+"\":\""+file+"\",";
+    }
+    index.back()='}'; index+="}\n";
+    atomic_output(path,[&](auto& out){write_bytes(out,index.data(),index.size());});
+}
+Loaded load_safetensors(const std::string& path,const Tokenizer& tok) {
+    auto in=input(path); Fields meta; std::map<std::string,Descriptor> desc;
+    read_header(in,meta,desc); auto [c,s]=parse_meta(meta,tok);
+    auto m=std::make_unique<Model>(c,0,false);
+    read_payload(in,desc,tensors(*m)); return {std::move(m),s,false};
+}
+static Loaded load_indexed(const std::string& path,const Tokenizer& tok) {
+    auto in=input(path); in.seekg(0,std::ios::end); const auto length=in.tellg();
+    check(length>0 && uint64_t(length)<=header_limit,"invalid Safetensors index size"); in.seekg(0);
+    std::string text(size_t(length),'\0'); read_bytes(in,text.data(),text.size());
+    Fields weights; uint64_t total=0; Json json(text);
+    json.object([&](const std::string& key) {
+        if(key=="metadata" && !total) {
+            json.object([&](const std::string& k){check(k=="total_size" && !total,"bad index metadata"); total=json.integer();});
+            check(total>0,"missing index total_size");
+        } else if(key=="weight_map" && weights.empty()) {
+            json.object([&](const std::string& k){
+                auto f=json.str();
+                check(f.starts_with("model-") && f.ends_with(".safetensors") && f.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-.")==f.npos,
+                      "unsafe or unsupported Safetensors shard name");
+                check(weights.emplace(k,f).second,"duplicate indexed tensor");
+            });
+            check(!weights.empty(),"empty Safetensors weight map");
+        } else throw std::runtime_error("invalid Safetensors index");
+    });
+    json.finish(); check(!weights.empty() && total,"incomplete Safetensors index");
+    auto dir=std::filesystem::path(path).parent_path();
+    auto first=input((dir/weights.begin()->second).string());
+    Fields meta; std::map<std::string,Descriptor> desc;
+    read_header(first,meta,desc); auto [c,s]=parse_meta(meta,tok);
+    check(total==mul(c.parameter_count(),4),"indexed tensor payload size mismatch");
+    first.close();
+    auto m=std::make_unique<Model>(c,0,false); auto all=tensors(*m);
+    check(all.size()==weights.size(),"indexed tensor count mismatch");
+    std::map<std::string,std::vector<Tensor>> shards;
+    for(auto& t:all) {
+        auto it=weights.find(t.name); check(it!=weights.end(),"missing indexed tensor: "+t.name);
+        shards[it->second].push_back(std::move(t));
+    }
+    for(const auto& [file,list]:shards) {
+        auto shard=input((dir/file).string()); Fields shard_meta; desc.clear(); read_header(shard,shard_meta,desc);
+        check(shard_meta==meta,"Safetensors shard metadata mismatch"); read_payload(shard,desc,list);
+    }
     return {std::move(m),s,false};
 }
 Loaded load_weights(const std::string& path,const Tokenizer& tok) {
+    if(path.ends_with(".safetensors.index.json")) return load_indexed(path,tok);
     if(std::filesystem::path(path).extension()==".safetensors") return load_safetensors(path,tok);
     return load_checkpoint(path,tok);
+}
+bool architecture_equal(const Config& a,const Config& b) {
+    std::ostringstream x,y; a.save(x); b.save(y); return x.str()==y.str();
 }
 }

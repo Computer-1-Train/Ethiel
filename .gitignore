@@ -1,7 +1,10 @@
 /build/
 /run/
 *.ethckpt
+*.ethpart
 *.ethdata
 *.ethtok
 
 *.safetensors
+
+node_modules/
