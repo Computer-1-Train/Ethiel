@@ -24,10 +24,10 @@ jobs:
     env:
       WORKER: ${{ matrix.worker }}
     steps:
-      - name: Say hello and keep a short overlap window
+      - name: Say hello and hold the concurrency window
         run: |
           printf 'Hello world from worker %s on %s at %s\n' "$WORKER" "$RUNNER_NAME" "$(date -u +%FT%TZ)"
-          sleep 15
+          sleep 55
       - name: Simulate the time limit and checkpoint worker 00
         if: matrix.worker == '00'
         run: |
