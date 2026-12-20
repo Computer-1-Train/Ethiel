@@ -10,20 +10,7 @@ if [[ ! -x "$b" ]]; then
 fi
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-2}
 export OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-1}
-mkdir -p "$run/source"
-commit=d5678bc8ac0cdd79dbd5e44d4130271018bcec4e
-if [[ ! -s "$run/source/README" || ! -s "$run/source/train.txt" || ! -s "$run/source/valid.txt" || ! -s "$run/source/test.txt" ]]; then
-    src=$(mktemp -d "$run/source-download.XXXXXX")
-    trap 'rm -rf -- "$src"' EXIT
-    curl --fail --silent --show-error --location --retry 2 --max-time 90 \
-        "https://codeload.github.com/pytorch/examples/tar.gz/$commit" |
-        tar -xz --strip-components=4 -C "$src" --wildcards '*/word_language_model/data/wikitext-2/*'
-    for f in README train.txt valid.txt test.txt; do
-        test -s "$src/$f"
-        mv -- "$src/$f" "$run/source/$f"
-    done
-fi
-printf 'Corpus: WikiText-2 (pytorch/examples@%s)\n' "$commit"
+scripts/fetch-wikitext2.sh "$run/source"
 checkpoint="$run/pretrain.ethckpt"
 tok=(--tokenizer "$run/tokenizer.ethtok")
 common=("${tok[@]}" --data "$run/train.ethdata" --val "$run/valid.ethdata" --out "$checkpoint" --eval-limit 128)

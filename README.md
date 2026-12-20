@@ -113,9 +113,9 @@ Public standard Linux runner availability, quotas, concurrency, and hardware are
 
 ### Set up the Hub and prepare data
 
-1. Create a Hugging Face **dataset** repository for prepared inputs, and a separate **model** repository for run state and outputs. Private repositories are recommended when the data or intermediate states should not be public. Confirm redistribution rights and provide attribution for the input data.
-2. In **GitHub → Settings → Secrets and variables → Actions**, add repository variables `HF_INPUT_REPO` (for example, `owner/data`) and `HF_REPO_ID` (for example, `Nexuss0781/ethiel`). `HF_STATE_REPO` is accepted as a fallback for `HF_REPO_ID`. Optionally set `HF_STATE_BRANCH` (default `main`; the branch must exist). Add the `HF_TOKEN` **repository secret** with read access to the input dataset and write access to the model repository. For local input uploads, use a token with dataset write permission. Do not add these tokens to the repository or workflow inputs.
-3. Stage the disjoint splits using the same tokenizer for both phases. Fit that tokenizer using only pretraining's training text, not on validation or test. Use at least 20 training records per phase for a full matrix. Split by source document/conversation before preparation; if upstream records are fragments of the same source, curate the splits to prevent leakage. `stage-matrix-data.sh` assigns whole training records round-robin before it makes windows.
+1. The standard Actions workflows use `Nexuss0781/ethiel` directly. Prepared WikiText-2 inputs live under `inputs/wikitext-2/`; job checkpoints and model releases live under `runs/`. Confirm redistribution rights before staging any other corpus in this repository.
+2. In **GitHub → Settings → Secrets and variables → Actions**, add the `HF_TOKEN` **repository secret** with read and write access to `Nexuss0781/ethiel`. No `HF_INPUT_REPO` variable is required or used by these workflows. For model output, `HF_REPO_ID` (or `HF_STATE_REPO`) and `HF_STATE_BRANCH` are optional overrides; the default output is `Nexuss0781/ethiel` on `main`. Do not put tokens into the repository or workflow inputs.
+3. Stage the disjoint splits using the same tokenizer for both phases. Fit that tokenizer using only pretraining's training text, not on validation or test. Use at least 20 training records per phase for a full matrix. Split by source document/conversation before preparation; if upstream records are fragments of the same source, curate the splits to prevent leakage. `stage-matrix-data.sh` prepares the training split first, then assigns whole prepared records to balance record counts and supervised tokens. All windows stay inside the training split; validation and test are prepared separately.
 
 ```bash
 make -j4
@@ -126,7 +126,7 @@ scripts/stage-matrix-data.sh sft corpus/tokenizer.ethtok \
   corpus/instructions-train.tsv corpus/instructions-validation.tsv corpus/instructions-test.tsv \
   512 20 run/actions-input
 npm ci --ignore-scripts --prefix scripts/hub
-# Set HF_INPUT_REPO and HF_TOKEN in your shell before uploading.
+# Set HF_TOKEN in your shell before uploading to the default model repository.
 node scripts/hub/upload-input.mjs run/actions-input
 ```
 
@@ -142,3 +142,95 @@ After the workflow is on the default branch, run **Actions → Matrix training �
 - To fine-tune, dispatch **Matrix training** again with `phase=sft`, `round=1`, `window=1`, and the same `series` after pretraining is published. SFT uses the canonical checkpoint behind the published pretraining model and assistant-only supervision; later SFT rounds start from the previous SFT checkpoint. For held-out evaluation, separately dispatch **Test published model** with the same phase and dataset revision used for that phase. It evaluates the published indexed model and records NLL and perplexity in the Actions summary.
 
 The local protocol test (`npm ci --ignore-scripts --prefix scripts/hub && bash tests/actions.sh`) simulates Hub storage without credentials. It checks timed checkpointing, selective resume, multiple rounds, indexed model equivalence, missing shard rejection, SFT, and held-out testing. A real Actions run additionally requires the Hub repositories and credentials above.
+
+### Balanced WikiText-2 input for the 20-job matrix
+
+```bash
+make -j2
+scripts/prepare-wikitext2-matrix.sh run/wikitext2-matrix
+```
+
+This downloads the same pinned WikiText-2 mirror as the baseline, inventories each official split, fits the tokenizer on the training split, and prepares 256-position training windows. It writes `source-stats.tsv` (raw bytes, physical rows, nonblank rows and whitespace-delimited words) and the upload-ready `dataset/` directory. A raw source row is not a model record: long rows become multiple windows. The script keeps the mirror's whitespace-only rows to match the earlier WikiText-2 baseline.
+
+The C++ `shard-data` command balances **whole prepared records**: it sets per-shard row quotas, assigns longer records first to the shard with the fewest supervised targets, and refines the allocation with swaps. `verify-shards` reopens the reference and every output file, then checks every token and loss mask against its source ordinal. It rejects extra files, changed records, missing/duplicated assignments, row spread above one, or a token spread above the optional `--max-target-gap`. Token counts are a workload proxy, not a guarantee of equal compute or topic mix. Exact token equality is not always achievable for other datasets without splitting records.
+
+On the pinned WikiText-2 inputs, all **41,819** training records and **3,444,588** supervised targets are covered exactly once. Each of the 20 shards has **2,090–2,091 records** and **172,229–172,230 targets**. Validation and test are separate files. To repeat the strict audit:
+
+```bash
+r=run/wikitext2-matrix
+./build/ethiel verify-shards --tokenizer "$r/dataset/tokenizer.ethtok" \
+  --data "$r/reference.ethdata" --dir "$r/dataset/pretrain" --count 20 --max-target-gap 1
+```
+
+Use **Prepare WikiText-2 matrix dataset** in GitHub Actions to prepare, audit, and upload these files. The workflow uses the built-in WikiText-2 destination and needs an `HF_TOKEN` secret with write access to `Nexuss0781/ethiel`. It reports the resulting dataset commit SHA in the job summary; use that SHA for **Matrix training → pretrain**, with `workers=20`. This preparation workflow does not start training automatically. For a local upload instead, use `node scripts/hub/upload-input.mjs run/wikitext2-matrix/dataset` after installing its Node dependencies and setting the Hub environment variables outside chat.
+
+### Job-to-shard assignments and the verified downloader
+
+Preparation now seals each phase with `dataset-manifest.json`. It records the tokenizer SHA-256, phase and context, reference coverage audit, and each split file's relative name, byte size, SHA-256, record count, supervised target count, and Ethiel dataset identity. Re-stage older datasets that do not have this manifest; the planner refuses to guess filenames or train on an unsealed revision.
+
+The planner pins both the dataset commit SHA and the manifest SHA-256. Before launching the matrix, it writes `runs/<series>/<phase>/round-NNNN/allocation.json` to the model repository. Each matrix entry explicitly carries a worker ID and a data-shard ID; both are visible in the job name. In round 1, worker `00` receives `train-00.ethdata`, worker `01` receives `train-01.ethdata`, and so on. At the start of a **new round**, the data assignment rotates by one (`shard = (worker + round - 1) mod workers`), while ownership of model tensors stays fixed. An interrupted worker receives the **same shard** on every continuation window in its round. Its recovery marker includes its shard ID, dataset identity and manifest hash.
+
+Workers, consolidation, and held-out testing all use `scripts/hub/download-input.mjs`: workers fetch only their assigned training file; consolidation fetches validation; testing fetches test. Each uses the pinned revision, validates file size and SHA-256, and checks the prepared file's phase, context, record count, target count and identity against the manifest before using it. These checks verify the selected dataset file, not its suitability or training quality. The published model metadata also records the input repository, revision, and manifest hash used in training.
+
+Standalone tools also accept an optional `HF_INPUT_REPO=owner/repo` override for a separate Hugging Face dataset repository. Do not set it when targeting the built-in Actions location.
+
+To check exactly the download a worker receives without starting training, set `DATA_REVISION`, `PHASE`, and the appropriate `HF_TOKEN` in your shell, then:
+
+```bash
+make -j2
+npm ci --ignore-scripts --prefix scripts/hub
+ROUND=1 WORKER=7 DATA_SHARD=7 node scripts/hub/download-input.mjs worker run/worker-07-input
+node scripts/hub/download-input.mjs validation run/validation-input
+node scripts/hub/download-input.mjs test run/test-input
+```
+
+### Pretraining launch checklist
+
+1. Confirm the `Nexuss0781/ethiel` write/read smoke test passes. The same token must be able to write prepared inputs at `inputs/wikitext-2/` and, by default, checkpoints under `runs/`.
+2. Run **Prepare WikiText-2 matrix dataset**. It audits the 20 local partitions, publishes the sealed inputs, and reads **all 20 training shards, the validation split and the test split** back from the exact uploaded commit using the training downloader. Use only the verified dataset SHA from the job summary. The temporary CI artifact can be used for inspection; completed training jobs use the Hub, not CI artifacts, for handoff.
+3. Run **Matrix training** on the code revision that performed the verified preparation. Enter a new series, `phase=pretrain`, `workers=20`, `round=1`, `window=1` and the verified `dataset_revision`. Start with one round if piloting real data; choose the final number of rounds before creating the series because it is part of the immutable plan. Read the planner's assignment summary and check validation after consolidation before assuming the experimental partitioned optimizer is learning well.
+4. Run **Test published model** separately after selecting a completed pretraining run. These are workflow and dataset checks, not a certification of frontier quality or 100k-context training.
+
+### Production channel: processed WikiText-103
+
+The **Prepare processed WikiText-103** workflow takes the upstream `wikitext-103-v1` (processed, not `-raw-`) Parquet splits at a pinned Hub commit. It reuses the pilot tokenizer, prepares 256-position records, and audits all 20 training files against the reference: every record must occur exactly once, shard sizes differ by at most one record, and the target-count gap must be at most one 256-token window. It uploads the sealed input to `Nexuss0781/ethiel/inputs/wikitext-103-v1/` and reads all files back at a pinned commit before announcing the training revision.
+
+Run **Matrix training** with `dataset=wikitext-103-v1`, `channel=production`, that `dataset_revision`, `phase=pretrain`, `workers=20`, and a unique `series` for each new stage. Production fixes worker `i` to shard `i` and advances a persisted record cursor across rounds and stages on the same input revision. Each worker downloads only its assigned training shard and the common base. The initial production stage bootstraps from the verified WikiText-2 pilot rather than reinitializing. A later stage bootstraps from `models/checkpoint.ethckpt` and verifies its checksum against `models/result.json`.
+
+- **`models/`** is the stable current publication: all 20 FP32 Safetensors shards, their index, the tokenizer, canonical `checkpoint.ethckpt`, and `result.json`. Each validated round promotes the entire set in one Hub commit; a stale promotion is rejected. Load `models/model.safetensors.index.json` for inference or use `models/checkpoint.ethckpt` as the canonical training base.
+- **`checkpoints/<series>/pretrain/`** holds the plan, verified assignments, per-worker recovery snapshots, and assembled round history. Workers publish recoverable optimizer state every 1,000 local steps and before a time-boxed handoff. Rerunning a failed worker uses the latest stored snapshot. Completing a round carries forward the weights and data cursor, but begins a fresh local optimizer schedule for the next round.
+- The workflow dispatches the next window or round until the configured stage completes, then dispatches **Test published model**. Start a new production series when you want to extend that stage; it keeps the same `models/` path. This does not establish long-context model quality; training inputs are still at most 256 positions.
+
+### Direct Hugging Face Parquet input (metadata only)
+
+Use **Prepare Parquet range metadata** for future pretraining on a public Hugging Face dataset that already has Parquet files. Supply `source_repo`, its immutable `source_revision`, and the folder containing `train[-00000-of-00000].parquet` and, if provided by the source, corresponding `validation` and `test` files. The planner reads only Parquet trailers and footers. It publishes a small JSON manifest under `inputs/source-ranges/pretrain/`, then verifies its read-back. It does not upload Parquet, `.ethdata`, or a second tokenizer copy. The manifest pins the tokenizer already used by the production checkpoint.
+
+Start **Matrix training** with `input_mode=source`, `phase=pretrain`, and `dataset_revision` set to the **commit holding the published manifest**, not the upstream corpus commit. Choose `channel=production` to continue the canonical model, and match `workers` to the manifest. The same mode and manifest are passed through automatic continuation and held-out evaluation. For local or custom source selection, run:
+
+```bash
+node scripts/hub/plan-source-ranges.mjs plan source.json range-manifest.json
+node scripts/hub/plan-source-ranges.mjs publish range-manifest.json
+```
+
+Example `source.json` (replace the revision before running):
+
+```json
+{
+  "source": {"repo":"Salesforce/wikitext", "revision":"<40-character upstream commit>", "column":"text"},
+  "prefix":"wikitext-103-v1", "workers":20, "context":256
+}
+```
+
+Each assignment records file paths and half-open, zero-based row and row-group ranges. Training row counts differ by at most one; assignment does not imply token balance. Jobs read only the selected text column in overlapping groups using verified HTTP `206` byte ranges. A boundary group can be shared by two jobs; `200` full-file fallback is rejected. The C++ preprocessor streams the selected rows into temporary, tokenized `.ethdata`; only its integrity metadata and the training checkpoint persist. Checkpoint resume regenerates the same rows and rejects a changed prepared-data fingerprint.
+
+For a train-only source, `heldOutRows` explicitly reserves two disjoint tails (one validation and one test). Row disjointness alone does not flag duplicate articles or protect a pre-existing benchmark from contamination; choose or curate the source before a full Wikipedia run. Existing `sealed` jobs continue using their original prepared files and pinned manifests.
+
+### English Wikipedia MoE profile (manual launch only)
+
+`configs/production-wikipedia-moe.conf` is a 12-layer decoder with shared GQA attention and **10 SwiGLU experts per layer, top 2 per token**. With the existing 2,048-token vocabulary it has **351,085,056 total parameters** and **77,406,720 nominal active parameters** per token, including the shared weights. CPU kernels group the routed tokens per expert, run only selected expert FFNs, and train the router with an auxiliary load-balancing gradient. Training logs include expert dispatch counts; reported perplexity remains next-token cross-entropy. Experts are model components, not the 20 data workers or the 20 storage shards.
+
+The first MoE stage is **fresh initialization**, not a hidden conversion of the 4.75M dense checkpoint. Checkpoints and indexed Safetensors encode the architecture, and MoE resumes from its own model checkpoints. The dense checkpoint remains protected until its WikiText-103 stage reaches the final round; it is still accessible at its immutable Hub revision after a MoE publication. Subsequent stages with the same MoE profile continue from `models/checkpoint.ethckpt`. Normal dense runs and historical dense files remain compatible.
+
+**Plan English Wikipedia MoE input** reads footers for `wikimedia/wikipedia/20231101.en` and produces a metadata artifact with 20 balanced **article-count** assignments and separate row hold-outs. It does not download or upload the corpus and cannot start training. This is an English Wikipedia snapshot, not a live dump; compressed bytes and token counts are not interchangeable. Confirm the desired snapshot in the artifact. On approval, publish its `range-manifest.json` using `plan-source-ranges.mjs publish`, then start **Matrix training** with `model_profile=moe-wikipedia`, `input_mode=source`, `channel=production`, `phase=pretrain`, 20 workers, and the immutable manifest commit. Use a new series name. Each completed round promotes a single indexed 20-shard bundle to `models/` as before.
+
+The full-size profile needs a measured CPU throughput, memory, disk and validation-time preflight before committing to a full-corpus schedule. One default round is 500 optimizer updates per worker; neither one round nor the default number of rounds is a full Wikipedia pass. The 100k context is a model limit, not what is exercised by the 256-token training windows. CI covers small MoE training, routing, checkpoint recovery, assembly, and inference, not full-corpus training or target model quality.

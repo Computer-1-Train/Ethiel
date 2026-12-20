@@ -1,0 +1,80 @@
+name: Prepare Parquet range metadata
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: Public Hugging Face dataset owner/repo
+        type: string
+        required: true
+      source_revision:
+        description: Immutable source dataset commit SHA
+        type: string
+        required: true
+      parquet_folder:
+        description: Folder containing train, validation and test Parquet files (blank for repo root)
+        type: string
+      held_out_rows:
+        description: Train-only source — optionally reserve this many tail rows for each of validation and test
+        type: number
+        default: 0
+      workers:
+        description: Number of workers
+        type: number
+        default: 20
+  push:
+    branches: [arena/24f95dd9-ethiel]
+    paths: [.github/workflows/prepare-source-ranges.yml]
+permissions:
+  contents: read
+jobs:
+  plan:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      SOURCE_REPO: ${{ inputs.source_repo }}
+      SOURCE_REVISION: ${{ inputs.source_revision }}
+      PARQUET_FOLDER: ${{ inputs.parquet_folder }}
+      HELD_OUT_ROWS: ${{ inputs.held_out_rows }}
+      WORKERS: ${{ inputs.workers }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Read source footers and publish the range manifest only
+        run: |
+          npm ci --ignore-scripts --prefix scripts/hub
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          jq -n --arg repo "$SOURCE_REPO" --arg rev "$SOURCE_REVISION" --arg folder "$PARQUET_FOLDER" \
+            --argjson held "$HELD_OUT_ROWS" --argjson workers "$WORKERS" \
+            '{source:{repo:$repo,revision:$rev,column:"text"},prefix:$folder,heldOutRows:$held,workers:$workers}' > "$dir/source.json"
+          node scripts/hub/plan-source-ranges.mjs plan "$dir/source.json" "$dir/manifest.json"
+          revision=$(node scripts/hub/plan-source-ranges.mjs publish "$dir/manifest.json")
+          [[ $revision =~ ^[0-9a-f]{40}$ ]]
+          printf '::notice title=Verified source manifest revision::%s\n' "$revision"
+          printf 'Use `input_mode=source` and `dataset_revision=%s`. Only the range manifest was published.\n' "$revision" >> "$GITHUB_STEP_SUMMARY"
+  live-range-smoke:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify a live public Parquet source without publishing or starting training
+        run: |
+          make -j4
+          npm ci --ignore-scripts --prefix scripts/hub
+          SOURCE_REVISION=$(curl -fsSL --retry 3 https://huggingface.co/api/datasets/Salesforce/wikitext | jq -er .sha)
+          export SOURCE_REVISION
+          node scripts/hub/check-live-source-ranges.mjs

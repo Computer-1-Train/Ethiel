@@ -67,7 +67,7 @@ static void read_floats(std::istream& i,F* f,size_t size,uint64_t& h,bool varian
 }
 void save_checkpoint(const std::string& path,Model& model,const Tokenizer& tok,const State& state,bool opt) {
     atomic_output(path,[&](auto& o){
-        o.write("ETHCKPT1",8); put(o,opt); put(o,tok.identity(),8); model.c.save(o);
+        o.write(model.c.moe()?"ETHCKPT2":"ETHCKPT1",8); put(o,opt); put(o,tok.identity(),8); model.c.save(o);
         put(o,U(state.phase)); state.plan.save(o); put(o,state.step); put(o,state.dataset,8);
         uint64_t h=hash_start;
         for(auto* p:model.params()) {
@@ -81,10 +81,11 @@ void save_checkpoint(const std::string& path,Model& model,const Tokenizer& tok,c
     });
 }
 Loaded load_checkpoint(const std::string& path,const Tokenizer& tok,bool want_opt) {
-    auto i=input(path); magic(i,"ETHCKPT1"); U opt=get(i);
+    auto i=input(path); std::string format(8,'\0'); read_bytes(i,format.data(),8);
+    check(format=="ETHCKPT1" || format=="ETHCKPT2","wrong file type or version"); U opt=get(i);
     check(opt<=1 && (!want_opt || opt),"checkpoint has no resumable optimizer state or invalid flags");
     check(get(i,8)==tok.identity(),"checkpoint tokenizer mismatch");
-    Config c=Config::load(i); check(c.vocab==tok.vocab(),"checkpoint vocabulary mismatch");
+    Config c=Config::load(i,format=="ETHCKPT2"); check(c.vocab==tok.vocab(),"checkpoint vocabulary mismatch");
     U phase=get(i); check(phase==1 || phase==2,"invalid checkpoint phase");
     State s{Phase(phase),Plan::load(i),U(get(i)),get(i,8)};
     check((!opt || s.step>0) && s.step<=s.plan.steps,"invalid checkpoint step");

@@ -1,6 +1,7 @@
 #include "model.hpp"
 #include <bit>
 #include <numeric>
+#include <array>
 #ifdef ETHIEL_BLAS
 #include <cblas.h>
 #endif
@@ -10,6 +11,8 @@ void Config::validate() const {
     check(context>=2 && context<=100000 && dim && layers && heads && kv_heads && hidden &&
           vocab>=base_vocab && vocab<=65536 && dim<=16384 && hidden<=65536 && layers<=256,
           "model dimensions out of range (context must be 2..100000)");
+    check(experts>=1 && experts<=64 && (experts==1?experts_per_token==1:experts_per_token>=2 && experts_per_token<=experts) &&
+          std::isfinite(router_aux) && router_aux>=0 && router_aux<=1 && (moe() || router_aux==0),"invalid expert routing configuration");
     check(dim%heads==0 && heads%kv_heads==0 && (dim/heads)%2==0,"invalid attention head geometry");
     check(std::isfinite(theta) && std::isfinite(eps) && std::isfinite(init_std) && theta>1 && eps>0 && init_std>0,
           "invalid RoPE, normalization, or initialization setting");
@@ -17,9 +20,9 @@ void Config::validate() const {
 Config Config::parse(Fields& f) {
     Config c;
 #define UFIELD(k) c.k=number(take(f,#k,std::to_string(c.k)))
-    UFIELD(context); UFIELD(dim); UFIELD(layers); UFIELD(heads); UFIELD(kv_heads); UFIELD(hidden);
+    UFIELD(context); UFIELD(dim); UFIELD(layers); UFIELD(heads); UFIELD(kv_heads); UFIELD(hidden); UFIELD(experts); UFIELD(experts_per_token);
 #undef UFIELD
-    for(auto [key,p]: {std::pair{"theta",&c.theta},{"eps",&c.eps},{"init_std",&c.init_std}}) {
+    for(auto [key,p]: {std::pair{"theta",&c.theta},{"eps",&c.eps},{"init_std",&c.init_std},{"router_aux",&c.router_aux}}) {
         auto s=take(f,key); if(!s.empty()) *p=real(s);
     }
     return c;
@@ -27,38 +30,58 @@ Config Config::parse(Fields& f) {
 void Config::save(std::ostream& o) const {
     for(U n:{context,dim,layers,heads,kv_heads,hidden,vocab}) put(o,n);
     for(float f:{theta,eps,init_std}) put(o,std::bit_cast<U>(f));
+    if(moe()) { put(o,experts); put(o,experts_per_token); put(o,std::bit_cast<U>(router_aux)); }
 }
-Config Config::load(std::istream& i) {
+Config Config::load(std::istream& i,bool moe) {
     Config c;
     for(U* n:{&c.context,&c.dim,&c.layers,&c.heads,&c.kv_heads,&c.hidden,&c.vocab}) *n=get(i);
     for(float* f:{&c.theta,&c.eps,&c.init_std}) *f=std::bit_cast<float>(U(get(i)));
-    c.validate(); return c;
+    if(moe) { c.experts=get(i); c.experts_per_token=get(i); c.router_aux=std::bit_cast<float>(U(get(i))); }
+    c.validate(); check(c.moe()==moe,"checkpoint architecture/version mismatch"); return c;
 }
 static U kw(const Config& c) { return (c.dim/c.heads)*c.kv_heads; }
 static Config validated(Config c) { c.validate(); return c; }
 Block::Block(const Config& c):n1(c.dim,false),q(mul(c.dim,c.dim)),k(mul(kw(c),c.dim)),v(k.w.size()),
-    o(q.w.size()),n2(c.dim,false),gate(mul(c.hidden,c.dim)),up(gate.w.size()),down(gate.w.size()) {}
+    o(q.w.size()),n2(c.dim,false),router(c.moe()?mul(c.experts,c.dim):0) {
+    experts.reserve(c.experts);
+    for(U i=0;i<c.experts;++i) experts.emplace_back(mul(c.hidden,c.dim));
+}
 Model::Model(Config config,U seed,bool initialize):c(validated(config)),embed(mul(c.vocab,c.dim)),norm(c.dim,false) {
+    if(c.moe()) route_counts.resize(mul(c.layers,c.experts));
     blocks.reserve(c.layers); for(U n=0;n<c.layers;++n) blocks.emplace_back(c);
     if(!initialize) return;
     std::mt19937 rng(seed);
     std::normal_distribution<float> normal(0,c.init_std);
     for(auto* p:params()) for(float& w:p->w) w=p->decay?normal(rng):1.f;
     const float residual=1.f/std::sqrt(2.f*c.layers);
-    for(auto& b:blocks) for(auto* p:{&b.o,&b.down}) for(float& w:p->w) w*=residual;
+    for(auto& b:blocks) {
+        for(float& w:b.o.w) w*=residual;
+        for(auto& e:b.experts) for(float& w:e.down.w) w*=residual;
+    }
 }
 std::vector<Param*> Model::params() {
     std::vector<Param*> p{&embed};
-    for(auto& b:blocks) p.insert(p.end(),{&b.n1,&b.q,&b.k,&b.v,&b.o,&b.n2,&b.gate,&b.up,&b.down});
+    for(auto& b:blocks) {
+        p.insert(p.end(),{&b.n1,&b.q,&b.k,&b.v,&b.o,&b.n2});
+        if(c.moe()) p.push_back(&b.router);
+        for(auto& e:b.experts) p.insert(p.end(),{&e.gate,&e.up,&e.down});
+    }
     p.push_back(&norm); return p;
 }
 size_t Config::parameter_count() const {
-    return mul(vocab,dim)+dim+mul(layers,2ULL*dim + 2ULL*dim*(dim+kw(*this)) + 3ULL*dim*hidden);
+    return active_parameter_count()+mul(layers,3ULL*dim*hidden*(experts-experts_per_token));
+}
+size_t Config::active_parameter_count() const {
+    return mul(vocab,dim)+dim+mul(layers,2ULL*dim + 2ULL*dim*(dim+kw(*this)) +
+        (moe()?uint64_t(experts)*dim:0) + 3ULL*dim*hidden*experts_per_token);
 }
 size_t Model::parameter_count() const {
     return c.parameter_count();
 }
-void Model::zero_grad() { for(auto* p:params()) if(p->trainable) p->g.assign(p->w.size(),0); }
+void Model::zero_grad() {
+    std::fill(route_counts.begin(),route_counts.end(),0);
+    for(auto* p:params()) if(p->trainable) p->g.assign(p->w.size(),0);
+}
 size_t Sample::targets() const {
     return mask.size()<2?0:std::count(mask.begin()+1,mask.end(),uint8_t(1));
 }
@@ -206,7 +229,84 @@ static void attention_back(const Config& c,const F& q,const F& k,const F& v,cons
 }
 static void add(F& a,const F& b) { for(size_t i=0;i<a.size();++i) a[i]+=b[i]; }
 static float sigmoid(float f) { return 1.f/(1.f+std::exp(-f)); }
-struct Work { F inv1,n1,q,k,v,a,lse,mid,inv2,n2,g,u,h; };
+struct ExpertWork { F g,u,h,input,out,weights; std::vector<U> rows; };
+struct Work { F inv1,n1,q,k,v,a,lse,mid,inv2,n2,route; ExpertWork dense; std::vector<ExpertWork> experts; };
+static F expert_forward(const Expert& e,const F& x,U n,U d,U f,ExpertWork& w) {
+    w.g=linear(x,e.gate,n,d,f); w.u=linear(x,e.up,n,d,f); w.h.resize(w.g.size());
+    for(size_t i=0;i<w.h.size();++i) w.h[i]=w.g[i]*sigmoid(w.g[i])*w.u[i];
+    return linear(w.h,e.down,n,f,d);
+}
+static void expert_backward(Expert& e,const F& x,const F& dy,U n,U d,U f,const ExpertWork& w,F& dx) {
+    F dh(w.h.size()),dg(w.g.size()),du(w.u.size());
+    linear_back(w.h.data(),e.down,dy,dh.data(),n,f,d);
+    for(size_t i=0;i<dh.size();++i) {
+        float g=w.g[i], s=sigmoid(g);
+        dg[i]=dh[i]*w.u[i]*s*(1+g*(1-s)); du[i]=dh[i]*g*s;
+    }
+    linear_back(x.data(),e.gate,dg,dx.data(),n,d,f);
+    linear_back(x.data(),e.up,du,dx.data(),n,d,f);
+}
+static F routed_forward(const Config& c,const Block& b,U t,Work& w) {
+    const U d=c.dim,n=c.experts,k=c.experts_per_token;
+    w.route=linear(w.n2,b.router,t,d,n);
+    w.experts.resize(n);
+    std::array<U,64> selected{};
+    for(U row=0;row<t;++row) {
+        const float* logits=w.route.data()+size_t(row)*n;
+        std::iota(selected.begin(),selected.begin()+n,U(0));
+        check(std::all_of(logits,logits+n,[](float v){return std::isfinite(v);}),"non-finite expert router logits");
+        std::partial_sort(selected.begin(),selected.begin()+k,selected.begin()+n,[&](U a,U b){return logits[a]>logits[b] || (logits[a]==logits[b] && a<b);});
+        float z=0, top=logits[selected[0]];
+        for(U i=0;i<k;++i) z+=std::exp(logits[selected[i]]-top);
+        for(U i=0;i<k;++i) {
+            auto& e=w.experts[selected[i]];
+            e.rows.push_back(row); e.weights.push_back(std::exp(logits[selected[i]]-top)/z);
+        }
+    }
+    F y(w.n2.size());
+    for(U id=0;id<n;++id) {
+        auto& e=w.experts[id]; U m=e.rows.size(); if(!m) continue;
+        e.input.resize(mul(m,d));
+        for(U i=0;i<m;++i) std::copy_n(w.n2.data()+size_t(e.rows[i])*d,d,e.input.data()+size_t(i)*d);
+        e.out=expert_forward(b.experts[id],e.input,m,d,c.hidden,e);
+        for(U i=0;i<m;++i) for(U j=0;j<d;++j) y[size_t(e.rows[i])*d+j]+=e.weights[i]*e.out[size_t(i)*d+j];
+    }
+    return y;
+}
+static void routed_backward(const Config& c,Block& b,const F& dy,U t,const Work& w,F& dx,float aux_scale) {
+    const U d=c.dim,n=c.experts;
+    F route_grad(w.route.size()),mean(t);
+    for(U id=0;id<n;++id) {
+        const auto& e=w.experts[id]; U m=e.rows.size(); if(!m) continue;
+        F de(e.out.size()),di(e.input.size());
+        for(U i=0;i<m;++i) {
+            U row=e.rows[i]; const float* g=dy.data()+size_t(row)*d;
+            float s=e.weights[i]*dot(g,e.out.data()+size_t(i)*d,d);
+            route_grad[size_t(row)*n+id]=s; mean[row]+=s;
+            for(U j=0;j<d;++j) de[size_t(i)*d+j]=g[j]*e.weights[i];
+        }
+        expert_backward(b.experts[id],e.input,de,m,d,c.hidden,e,di);
+        for(U i=0;i<m;++i) for(U j=0;j<d;++j) dx[size_t(e.rows[i])*d+j]+=di[size_t(i)*d+j];
+    }
+    for(U id=0;id<n;++id) {
+        const auto& e=w.experts[id];
+        for(size_t i=0;i<e.rows.size();++i) route_grad[size_t(e.rows[i])*n+id]-=e.weights[i]*mean[e.rows[i]];
+    }
+    // Load-balancing auxiliary gradient: E * sum(stopgrad(dispatch_fraction) * mean(router_prob)).
+    // Dispatch is capacity-free (no dropped tokens); only selected experts run the FFN.
+    if(c.router_aux>0) {
+        const float scale=aux_scale*c.router_aux*float(n)/float(t);
+        std::array<float,64> p{},frac{};
+        for(U j=0;j<n;++j) frac[j]=float(w.experts[j].rows.size())/(float(t)*float(c.experts_per_token));
+        for(U i=0;i<t;++i) {
+            const float* l=w.route.data()+size_t(i)*n;
+            float top=*std::max_element(l,l+n),sum=0,weighted=0;
+            for(U j=0;j<n;++j) {p[j]=std::exp(l[j]-top); sum+=p[j]; weighted+=p[j]*frac[j];}
+            for(U j=0;j<n;++j) route_grad[size_t(i)*n+j]+=scale*(p[j]/sum)*(frac[j]-weighted/sum);
+        }
+    }
+    linear_back(w.n2.data(),b.router,route_grad,dx.data(),t,d,n);
+}
 static F block_forward(const Config& c,const Block& b,const F& x,U t,U start,const Rope& rope,Work& w,Cache::Layer* cache) {
     U d=c.dim, kd=kw(c), f=c.hidden;
     w.n1=rms(x,b.n1,t,d,c.eps,w.inv1);
@@ -218,20 +318,14 @@ static F block_forward(const Config& c,const Block& b,const F& x,U t,U start,con
     w.a=attention(c,w.q,cache?cache->k:w.k,cache?cache->v:w.v,t,start,w.lse);
     w.mid=linear(w.a,b.o,t,d,d); add(w.mid,x);
     w.n2=rms(w.mid,b.n2,t,d,c.eps,w.inv2);
-    w.g=linear(w.n2,b.gate,t,d,f); w.u=linear(w.n2,b.up,t,d,f); w.h.resize(w.g.size());
-    for(size_t i=0;i<w.h.size();++i) w.h[i]=w.g[i]*sigmoid(w.g[i])*w.u[i];
-    F y=linear(w.h,b.down,t,f,d); add(y,w.mid); return y;
+    F y=c.moe()?routed_forward(c,b,t,w):expert_forward(b.experts[0],w.n2,t,d,f,w.dense);
+    add(y,w.mid); return y;
 }
-static F block_backward(const Config& c,Block& b,const F& x,const F& dy,U t,const Rope& rope,const Work& w) {
+static F block_backward(const Config& c,Block& b,const F& x,const F& dy,U t,const Rope& rope,const Work& w,float aux_scale) {
     U d=c.dim,kd=kw(c),f=c.hidden;
-    F dh(w.h.size()), dg(w.g.size()),du(w.u.size()),dn2(x.size()),dmid=dy;
-    linear_back(w.h.data(),b.down,dy,dh.data(),t,f,d);
-    for(size_t i=0;i<dh.size();++i) {
-        float g=w.g[i], s=sigmoid(g);
-        dg[i]=dh[i]*w.u[i]*s*(1+g*(1-s)); du[i]=dh[i]*g*s;
-    }
-    linear_back(w.n2.data(),b.gate,dg,dn2.data(),t,d,f);
-    linear_back(w.n2.data(),b.up,du,dn2.data(),t,d,f);
+    F dn2(x.size()),dmid=dy;
+    if(c.moe()) routed_backward(c,b,dy,t,w,dn2,aux_scale);
+    else expert_backward(b.experts[0],w.n2,dy,t,d,f,w.dense,dn2);
     rms_back(w.mid,b.n2,w.inv2,dn2,dmid,t,d);
     F da(x.size()),dq(x.size()),dk(w.k.size()),dv(w.v.size()),dn1(x.size()),dx=dmid;
     linear_back(w.a.data(),b.o,dmid,da.data(),t,d,d);
@@ -273,9 +367,12 @@ double Model::loss(const Sample& s,bool backward,float grad_scale) {
     check(s.tokens.back()<c.vocab,"target outside vocabulary");
     F x=embed_rows(c,embed,s.tokens,t),inv; Rope rope(c,t,0);
     std::vector<F> boundaries;
-    for(auto& b:blocks) {
-        Work w; F next=block_forward(c,b,x,t,0,rope,w,nullptr);
-        if(backward) boundaries.push_back(std::move(x));
+    for(U layer=0;layer<c.layers;++layer) {
+        Work w; F next=block_forward(c,blocks[layer],x,t,0,rope,w,nullptr);
+        if(backward) {
+            boundaries.push_back(std::move(x));
+            if(c.moe()) for(U e=0;e<c.experts;++e) route_counts[size_t(layer)*c.experts+e]+=w.experts[e].rows.size();
+        }
         x=std::move(next);
     }
     F z=rms(x,norm,t,d,c.eps,inv), dz(backward?x.size():0);
@@ -311,7 +408,7 @@ double Model::loss(const Sample& s,bool backward,float grad_scale) {
         F dx(x.size()); rms_back(x,norm,inv,dz,dx,t,d);
         for(U i=c.layers;i-->0;) {
             Work w; block_forward(c,blocks[i],boundaries[i],t,0,rope,w,nullptr);
-            dx=block_backward(c,blocks[i],boundaries[i],dx,t,rope,w);
+            dx=block_backward(c,blocks[i],boundaries[i],dx,t,rope,w,grad_scale*float(rows.size()));
         }
         if(embed.trainable) for(U r=0;r<t;++r) for(U j=0;j<d;++j) embed.g[size_t(s.tokens[r])*d+j]+=dx[size_t(r)*d+j];
     }

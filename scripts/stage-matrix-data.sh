@@ -19,17 +19,11 @@ if [[ -e $out/$phase ]]; then echo "Phase already exists: $out/$phase" >&2; exit
 if [[ -e $out/tokenizer.ethtok ]]; then cmp -- "$tok" "$out/tokenizer.ethtok"; fi
 work=$(mktemp -d "$out/.stage.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-mkdir -- "$work/compiled"
-# Split whole input records before windowing; no fragments from one document cross workers.
-LC_ALL=C ETHIEL_WORK="$work" awk -v n="$workers" 'length($0) && $0 != "\r" {
-    file=sprintf("%s/raw-%02d", ENVIRON["ETHIEL_WORK"], count++ % n); print $0 > file
-}' < "$train"
 args=(prepare --phase "$phase" --tokenizer "$tok" --context "$context")
-for ((i=0;i<workers;i++)); do
-    printf -v suffix '%02d' "$i"
-    "$bin" "${args[@]}" --input "$work/raw-$suffix" --out "$work/compiled/train-$suffix.ethdata"
-done
+"$bin" "${args[@]}" --input "$train" --out "$work/reference.ethdata"
+"$bin" shard-data --tokenizer "$tok" --data "$work/reference.ethdata" --out "$work/compiled" --count "$workers"
 "$bin" "${args[@]}" --input "$validation" --out "$work/compiled/validation.ethdata"
 "$bin" "${args[@]}" --input "$test" --out "$work/compiled/test.ethdata"
+ETHIEL_BINARY="$bin" node "$(dirname "$0")/hub/seal-dataset.mjs" "$phase" "$tok" "$work/compiled" "$work/reference.ethdata" "$workers"
 if [[ ! -e $out/tokenizer.ethtok ]]; then cp -- "$tok" "$out/tokenizer.ethtok"; fi
 mv -- "$work/compiled" "$out/$phase"

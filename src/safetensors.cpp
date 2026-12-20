@@ -25,10 +25,13 @@ std::vector<Tensor> tensors(Model& m) {
             {root+"attention.v.weight",&b.v,{k,d}},
             {root+"attention.out.weight",&b.o,{d,d}},
             {root+"ffn_norm.weight",&b.n2,{d}},
-            {root+"ffn.gate.weight",&b.gate,{c.hidden,d}},
-            {root+"ffn.up.weight",&b.up,{c.hidden,d}},
-            {root+"ffn.down.weight",&b.down,{d,c.hidden}},
         });
+        if(c.moe()) list.push_back({root+"router.weight",&b.router,{c.experts,d}});
+        for(U j=0;j<c.experts;++j) {
+            auto& e=b.experts[j]; const auto prefix=root+(c.moe()?"experts."+std::to_string(j)+".":"ffn.");
+            list.insert(list.end(),{{prefix+"gate.weight",&e.gate,{c.hidden,d}},
+                {prefix+"up.weight",&e.up,{c.hidden,d}}, {prefix+"down.weight",&e.down,{d,c.hidden}}});
+        }
     }
     list.push_back({"output_norm.weight",&m.norm,{d}});
     return list;
@@ -38,7 +41,7 @@ std::string decimal(float f) {
     check(ec==std::errc{},"cannot serialize floating-point setting"); return std::string(buf,end);
 }
 Fields metadata(const Config& c,const Tokenizer& tok,const State& s) {
-    return {{"ethiel_format","1"},{"rope_layout","interleaved"},{"tied_embeddings","true"},
+    Fields fields={{"ethiel_format",c.moe()?"2":"1"},{"rope_layout","interleaved"},{"tied_embeddings","true"},
             {"phase",name(s.phase)},{"step",std::to_string(s.step)},
             {"tokenizer_fingerprint",std::to_string(tok.identity())},
             {"context",std::to_string(c.context)},{"dim",std::to_string(c.dim)},
@@ -46,6 +49,12 @@ Fields metadata(const Config& c,const Tokenizer& tok,const State& s) {
             {"kv_heads",std::to_string(c.kv_heads)},{"hidden",std::to_string(c.hidden)},
             {"vocab",std::to_string(c.vocab)},{"theta",decimal(c.theta)},
             {"eps",decimal(c.eps)},{"init_std",decimal(c.init_std)}};
+    if(c.moe()) {
+        fields["experts"]=std::to_string(c.experts);
+        fields["experts_per_token"]=std::to_string(c.experts_per_token);
+        fields["router_aux"]=decimal(c.router_aux);
+    }
+    return fields;
 }
 void float_tensor(std::ostream& o,const F& w) {
     std::array<unsigned char,16384> buf;
@@ -156,10 +165,12 @@ static void read_header(std::istream& in,Fields& meta,std::map<std::string,Descr
     parser.finish();
 }
 static std::pair<Config,State> parse_meta(Fields meta,const Tokenizer& tok) {
-    check(take(meta,"ethiel_format")=="1" && take(meta,"rope_layout")=="interleaved" && take(meta,"tied_embeddings")=="true",
+    const auto format=take(meta,"ethiel_format");
+    check((format=="1" || format=="2") && take(meta,"rope_layout")=="interleaved" && take(meta,"tied_embeddings")=="true",
           "expected native Ethiel Safetensors weights");
     check(take(meta,"tokenizer_fingerprint")==std::to_string(tok.identity()),"Safetensors tokenizer mismatch");
     Config c=Config::parse(meta); c.vocab=number(take(meta,"vocab")); c.validate();
+    check(c.moe()==(format=="2"),"Safetensors architecture/version mismatch");
     check(c.vocab==tok.vocab(),"Safetensors vocabulary mismatch");
     State s{phase_of(take(meta,"phase")),{},number(take(meta,"step")),0};
     s.plan.steps=std::max(s.plan.steps,s.step);

@@ -22,8 +22,11 @@ void tokenizer_and_mask() {
     auto p=conversation(tok,{{usr,"assistant:ab"}},true);
     check(p.tokens.back()==asst && std::count(p.tokens.begin(),p.tokens.end(),asst)==1,"role token isolation");
 }
-void gradient() {
-    auto c=tiny(); Model model(c,9);
+Config tiny_moe() {
+    auto c=tiny(); c.experts=4; c.experts_per_token=2; return c;
+}
+void gradient(bool moe=false) {
+    auto c=moe?tiny_moe():tiny(); if(moe) c.experts_per_token=c.experts; Model model(c,9);
     Sample s{{bos,usr,48,asst,51,52,eot},{0,0,0,0,1,1,1}};
     model.zero_grad(); const double nll=model.loss(s,true);
     const auto y=model.logits(Tokens(s.tokens.begin(),s.tokens.end()-1));
@@ -49,8 +52,8 @@ void gradient() {
     close(p.rate(1),p.lr,1e-8,"warmup peak"); close(p.rate(3),p.min_lr,1e-8,"cosine floor");
     update(model,p,1); check(model.loss(s,false)<nll,"single AdamW step improves test loss");
 }
-void causal_cache() {
-    auto c=tiny(); Model model(c,17);
+void causal_cache(bool moe=false) {
+    auto c=moe?tiny_moe():tiny(); Model model(c,17);
     Tokens t={bos,7,15,35,121,8}; auto dense=model.logits(t);
     for(U prefix=1;prefix<=t.size();++prefix) {
         Tokens p(t.begin(),t.begin()+prefix); auto short_logits=model.logits(p);
@@ -73,8 +76,8 @@ void causal_cache() {
     bool rejected=false; try { model.infer({31},long_cache); } catch(const std::runtime_error&) { rejected=true; }
     check(rejected,"context overflow must fail");
 }
-void partitions() {
-    Tokenizer tok; const auto c=tiny(); Model initial(c,9);
+void partitions(bool moe=false) {
+    Tokenizer tok; const auto c=moe?tiny_moe():tiny(); Model initial(c,9);
     auto dir=std::filesystem::temp_directory_path()/("ethiel-partitions-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     check(std::filesystem::create_directory(dir),"cannot create partition test directory");
     struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code ec; std::filesystem::remove_all(path,ec); } } clean{dir};
@@ -125,6 +128,33 @@ void partitions() {
     check(result.state.step==2 && !result.optimizer && !result.state.dataset,"assembled checkpoint metadata");
     for(size_t i=0;i<combined.size();++i) check(combined[i]->w==expected[i],"assembly did not preserve owner tensor exactly");
 }
+void moe_routing() {
+    auto c=tiny_moe(); c.router_aux=.1f;
+    Model model(c,17), dense(tiny(),17);
+    model.embed.w=dense.embed.w; model.norm.w=dense.norm.w;
+    for(U l=0;l<c.layers;++l) {
+        auto& a=model.blocks[l]; const auto& b=dense.blocks[l];
+        a.n1.w=b.n1.w; a.q.w=b.q.w; a.k.w=b.k.w; a.v.w=b.v.w; a.o.w=b.o.w; a.n2.w=b.n2.w;
+        std::fill(a.router.w.begin(),a.router.w.end(),0);
+        for(auto& e:a.experts) {e.gate.w=b.experts[0].gate.w; e.up.w=b.experts[0].up.w; e.down.w=b.experts[0].down.w;}
+    }
+    const Tokens inputs{bos,31,49,9};
+    const auto mixed=model.logits(inputs), reference=dense.logits(inputs);
+    for(size_t i=0;i<mixed.size();++i) close(mixed[i],reference[i],1e-6,"identical experts reproduce dense FFN");
+    Sample s{inputs,{0,1,1,1}}; model.zero_grad(); model.loss(s,true);
+    for(U l=0;l<c.layers;++l) {
+        const auto& b=model.blocks[l];
+        for(U e=0;e<c.experts;++e) {
+            check(model.route_counts[size_t(l)*c.experts+e]==(e<2?3:0),"deterministic top-two routing without drops");
+            if(e>=2) for(const auto* p:{&b.experts[e].gate,&b.experts[e].up,&b.experts[e].down})
+                check(std::all_of(p->g.begin(),p->g.end(),[](float g){return g==0;}),"unselected expert ran the token gradient");
+        }
+        check(std::any_of(b.router.g.begin()+2*c.dim,b.router.g.end(),[](float g){return std::abs(g)>1e-6f;}),
+            "router balancing gradient must reach unselected logits");
+    }
+    size_t stored=0; for(auto* p:model.params()) stored+=p->w.size();
+    check(stored==c.parameter_count() && stored>c.active_parameter_count(),"MoE parameter accounting");
+}
 void dense_reference() {
     // A single attention-only block, with 2 Q heads sharing 1 KV head. Independently
     // calculate dense causal softmax and the full output for these known weights.
@@ -153,6 +183,6 @@ void dense_reference() {
 }
 }
 int main() {
-    try { tokenizer_and_mask(); gradient(); causal_cache(); dense_reference(); partitions(); std::cout<<"unit tests passed\n"; }
+    try { tokenizer_and_mask(); gradient(); gradient(true); causal_cache(); causal_cache(true); dense_reference(); partitions(); partitions(true); moe_routing(); std::cout<<"unit tests passed\n"; }
     catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
 }

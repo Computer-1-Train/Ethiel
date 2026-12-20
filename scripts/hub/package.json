@@ -1,1 +1,1 @@
-{"name":"ethiel-actions","private":true,"type":"module","dependencies":{"@huggingface/hub":"2.19.0"}}
+{"name":"ethiel-actions","private":true,"type":"module","dependencies":{"@huggingface/hub":"2.19.0","hyparquet":"1.35.2","hyparquet-compressors":"1.1.5"},"devDependencies":{"hyparquet-writer":"0.18.10"}}

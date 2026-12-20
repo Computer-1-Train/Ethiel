@@ -1,0 +1,54 @@
+name: Prepare WikiText-2 matrix dataset
+on:
+  workflow_dispatch:
+  push:
+    branches: ['arena/24f95dd9-ethiel']
+    paths: ['.github/workflows/prepare-wikitext2.yml']
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Prepare and verify all 20 shards
+        run: |
+          make -j4
+          scripts/prepare-wikitext2-matrix.sh
+          {
+            echo '### WikiText-2 source and shard audit'
+            echo '```text'
+            cat run/wikitext2-matrix/source-stats.tsv
+            cat run/wikitext2-matrix/dataset/pretrain/train-shards-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Archive the sealed dataset and audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: wikitext2-sealed-matrix-20
+          path: |
+            run/wikitext2-matrix/source-stats.tsv
+            run/wikitext2-matrix/dataset/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Publish and verify the Hub dataset revision
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          if [[ -z "$HF_TOKEN" ]]; then
+            echo '::error title=Training input is not configured::Set the HF_TOKEN Actions secret with write access to the input repository.'
+            exit 1
+          fi
+          npm ci --ignore-scripts --prefix scripts/hub
+          revision=$(node scripts/hub/upload-input.mjs run/wikitext2-matrix/dataset)
+          [[ $revision =~ ^[0-9a-f]{40}$ ]]
+          node scripts/hub/verify-input-revision.mjs "$revision" pretrain 20
+          location=$(node --input-type=module -e 'import {inputLocation} from "./scripts/hub/input-store.mjs"; const s=inputLocation(); console.log(`${s.repo}:${s.prefix || "/"}`);')
+          echo "::notice title=Verified training dataset::${location} at ${revision} (20 shards plus validation and test)"
+          printf 'Verified dataset revision for Matrix training: `%s`\n' "$revision" | tee -a "$GITHUB_STEP_SUMMARY"

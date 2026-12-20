@@ -13,7 +13,7 @@ void usage() {
     std::cout << R"(Ethiel — CPU-only decoder Transformer
 Usage: ethiel COMMAND [--key value ...]
   tokenizer --input text.txt --out tokenizer.ethtok [--vocab 512 --max-bytes 1048576 --min-count 2]
-  prepare --phase pretrain|sft --tokenizer FILE --input FILE --out FILE [--context 100000]
+  prepare --phase pretrain|sft --tokenizer FILE --input FILE|- --out FILE [--context 100000]
   pretrain --tokenizer FILE --data FILE --config FILE --out FILE [--from WEIGHTS] [training controls]
   finetune --tokenizer FILE --data FILE --from FILE --config FILE --out FILE [training controls]
   resume --tokenizer FILE --data FILE --from FILE --out FILE [training controls]
@@ -21,13 +21,15 @@ Usage: ethiel COMMAND [--key value ...]
   export --tokenizer FILE --checkpoint FILE --out FILE [.safetensors or .safetensors.index.json] [--shard-mib N | --shard-count N]
   inspect --tokenizer FILE --checkpoint FILE
   dataset-info --tokenizer FILE --data FILE
+  shard-data --tokenizer FILE --data FILE --out DIRECTORY [--count 20]
+  verify-shards --tokenizer FILE --data FILE --dir DIRECTORY [--count 20] [--max-target-gap N]
   init --tokenizer FILE --config FILE --out FILE
   partition-info --tokenizer FILE --checkpoint FILE
   assemble --tokenizer FILE --base FILE --manifest FILE --phase PHASE --parts N --round N --step N --out FILE
 Partition training: --from BASE --parts N --part N --round N [--recover FILE]
   generate --tokenizer FILE --checkpoint FILE --prompt TEXT [sampling controls]
   chat --tokenizer FILE --checkpoint FILE [--prompt TEXT --system TEXT] [sampling controls]
-Training controls: --val FILE --until STEP --save-every N --eval-every N --eval-limit N --log-every N --seconds N --seed-offset N
+Training controls: --val FILE --until STEP --save-every N --eval-every N --eval-limit N --log-every N --seconds N --seed-offset N --record-offset N
 Sampling controls: --max-new N --temperature F --top-k N --top-p F --seed N --prefill N
 Any command: --threads N (OpenMP; see README for configurations and formats)
 )";
@@ -78,7 +80,9 @@ void train(const std::string& cmd,Fields& f,const Tokenizer& tok,const std::stri
     const auto evals=number(take(f,"eval_every","100")), limit=number(take(f,"eval_limit","0"));
     const auto logs=number(take(f,"log_every","1"));
     const auto seconds=number(take(f,"seconds","0")), offset=number(take(f,"seed_offset","0"));
+    const auto record_offset=number(take(f,"record_offset","0"));
     const bool partitioned=f.contains("parts");
+    check(!record_offset || partitioned,"record offset requires a planned partition run");
     Partition partition; std::string recovery;
     if(partitioned) {
         partition={number(required(f,"part")),number(required(f,"parts")),number(required(f,"round")),0};
@@ -134,19 +138,27 @@ void train(const std::string& cmd,Fields& f,const Tokenizer& tok,const std::stri
     }
     U stop=until?until:s.plan.steps; check(stop>s.step && stop<=s.plan.steps,"nothing to run or --until exceeds configured steps");
     Order order(data.size(),s.plan.seed); std::cout << name(s.phase)<<" parameters="<<model->parameter_count()
-        <<" context="<<model->c.context<<" records="<<data.size()<<" starting_step="<<s.step<<'\n'<<std::flush;
+        <<" context="<<model->c.context<<" records="<<data.size()<<" starting_step="<<s.step<<" record_offset="<<record_offset<<'\n'<<std::flush;
     while(s.step<stop) {
         const U step=s.step+1;
-        const uint64_t cursor=uint64_t(s.step)*s.plan.batch;
+        const uint64_t cursor=record_offset+uint64_t(s.step)*s.plan.batch;
         std::vector<size_t> indices; indices.reserve(s.plan.batch);
         uint64_t count=0;
         for(U j=0;j<s.plan.batch;++j) { auto idx=order.at(cursor+j); indices.push_back(idx); count+=data.target_count(idx); }
         double loss=0; model->zero_grad();
         for(auto idx:indices) loss+=model->loss(data.at(idx),true,1.f/float(count));
         auto g=update(*model,s.plan,step); s.step=step;
-        if(logs && (step%logs==0 || step==stop))
+        if(logs && (step%logs==0 || step==stop)) {
             std::cout<<std::setprecision(9)<<"train step="<<step<<" targets="<<count<<" nll="<<loss/count
-                     <<" lr="<<s.plan.rate(step)<<" grad_norm="<<g<<'\n'<<std::flush;
+                     <<" lr="<<s.plan.rate(step)<<" grad_norm="<<g;
+            if(model->c.moe()) {
+                const auto& routes=model->route_counts;
+                const auto extremes=std::minmax_element(routes.begin(),routes.end());
+                std::cout<<" routed_expert_slots="<<std::count_if(routes.begin(),routes.end(),[](auto n){return n>0;})
+                         <<" route_min="<<*extremes.first<<" route_max="<<*extremes.second;
+            }
+            std::cout<<'\n'<<std::flush;
+        }
         const bool timed=seconds && std::chrono::steady_clock::now()>=deadline;
         if(timed || step==stop || (saves && step%saves==0)) {
             if(partitioned) save_partition(out,*model,tok,s,partition,step<s.plan.steps);
@@ -215,7 +227,7 @@ int main(int argc,char** argv) {
         if(argc<2 || std::string(argv[1])=="--help") { usage(); return 0; }
         std::string cmd=argv[1];
         check(cmd=="tokenizer" || cmd=="prepare" || cmd=="pretrain" || cmd=="finetune" || cmd=="resume" ||
-              cmd=="init" || cmd=="assemble" || cmd=="partition-info" || cmd=="dataset-info" || cmd=="eval" || cmd=="export" || cmd=="inspect" || cmd=="generate" || cmd=="chat","unknown command: "+cmd);
+              cmd=="init" || cmd=="assemble" || cmd=="partition-info" || cmd=="shard-data" || cmd=="verify-shards" || cmd=="dataset-info" || cmd=="eval" || cmd=="export" || cmd=="inspect" || cmd=="generate" || cmd=="chat","unknown command: "+cmd);
         auto f=cli(argc,argv); U threads=number(take(f,"threads","0"));
 #ifdef _OPENMP
         if(threads) { check(threads<=1024,"too many CPU threads"); omp_set_dynamic(0); omp_set_num_threads(threads); }
@@ -231,7 +243,7 @@ int main(int argc,char** argv) {
         const auto tok_path=required(f,"tokenizer"); auto tok=Tokenizer::load(tok_path);
         if(cmd=="prepare") {
             auto source=required(f,"input"),out=required(f,"out"); auto phase=phase_of(required(f,"phase"));
-            auto context=number(take(f,"context","100000")); unused(f); distinct(out,tok_path); distinct(out,source);
+            auto context=number(take(f,"context","100000")); unused(f); distinct(out,tok_path); if(source!="-") distinct(out,source);
             prepare(source,out,tok,phase,context); Dataset data(out,tok);
             std::cout<<"dataset: "<<out<<" records="<<data.size()<<" targets="<<data.supervised<<'\n';
         } else if(cmd=="init") {
@@ -248,9 +260,17 @@ int main(int argc,char** argv) {
             auto phase=phase_of(required(f,"phase")); U parts=number(required(f,"parts")),round=number(required(f,"round")),step=number(required(f,"step"));
             unused(f); distinct(out,manifest); distinct(out,tok_path); distinct(out,path);
             auto base=load_checkpoint(path,tok); assemble_partitions(manifest,out,base,tok,phase,parts,round,step);
+        } else if(cmd=="shard-data" || cmd=="verify-shards") {
+            auto source=required(f,"data"); U count=number(take(f,"count","20"));
+            if(cmd=="shard-data") {
+                auto dir=required(f,"out"); unused(f); shard_dataset(source,dir,tok,count);
+            } else {
+                auto dir=required(f,"dir"), limit=take(f,"max_target_gap"); unused(f);
+                verify_shards(source,dir,tok,count,limit.empty()?UINT64_MAX:number(limit),std::cout);
+            }
         } else if(cmd=="dataset-info") {
             auto path=required(f,"data"); unused(f); Dataset data(path,tok);
-            std::cout<<"phase="<<name(data.phase)<<" records="<<data.size()<<" targets="<<data.supervised<<" identity="<<data.identity<<'\n';
+            std::cout<<"phase="<<name(data.phase)<<" records="<<data.size()<<" targets="<<data.supervised<<" context="<<data.context<<" identity="<<data.identity<<'\n';
         } else if(cmd=="pretrain" || cmd=="finetune" || cmd=="resume") train(cmd,f,tok,tok_path);
         else if(cmd=="generate" || cmd=="chat") inference(cmd,f,tok);
         else {
@@ -271,7 +291,8 @@ int main(int argc,char** argv) {
                 std::cout<<"phase="<<name(l.state.phase)<<" step="<<l.state.step<<" optimizer="<<l.optimizer
                     <<" dataset="<<l.state.dataset<<" parameters="<<l.model->parameter_count()<<" context="<<c.context<<" vocab="<<c.vocab
                     <<" dim="<<c.dim<<" hidden="<<c.hidden<<" layers="<<c.layers<<" heads="<<c.heads
-                    <<" kv_heads="<<c.kv_heads<<" theta="<<c.theta<<" eps="<<c.eps<<" init_std="<<c.init_std<<'\n';
+                    <<" kv_heads="<<c.kv_heads<<" experts="<<c.experts<<" experts_per_token="<<c.experts_per_token
+                    <<" active_parameters="<<c.active_parameter_count()<<" router_aux="<<c.router_aux<<" theta="<<c.theta<<" eps="<<c.eps<<" init_std="<<c.init_std<<'\n';
             }
         }
     } catch(const std::exception& e) { std::cerr<<"error: "<<e.what()<<'\n'; return 1; }

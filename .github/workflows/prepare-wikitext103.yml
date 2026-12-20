@@ -1,0 +1,44 @@
+name: Prepare processed WikiText-103
+on:
+  workflow_dispatch:
+  push:
+    branches: [arena/24f95dd9-ethiel]
+    paths: [.github/workflows/prepare-wikitext103.yml]
+permissions:
+  contents: read
+concurrency:
+  group: ethiel-prepare-wikitext103
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      ETHIEL_DATASET: wikitext-103-v1
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build and verify the 20 production input shards
+        run: |
+          make -j4
+          npm ci --ignore-scripts --prefix scripts/hub
+          scripts/prepare-wikitext103-matrix.sh
+      - name: Publish and read back the pinned dataset
+        run: |
+          dir=run/wikitext103-matrix
+          revision=$(node scripts/hub/upload-input.mjs "$dir/dataset")
+          [[ $revision =~ ^[0-9a-f]{40}$ ]]
+          node scripts/hub/verify-input-revision.mjs "$revision" pretrain 20
+          printf '::notice title=Verified production dataset::%s\n' "$revision"
+          audit=$(jq -c '.audit' "$dir/dataset/pretrain/dataset-manifest.json")
+          printf '::notice title=Verified WikiText-103 shard totals::%s\n' "$audit"
+          {
+            printf 'Pinned WikiText-103 dataset revision: `%s`\n\n```text\n' "$revision"
+            cat "$dir/source-stats.tsv" "$dir/dataset/pretrain/train-shards-report.txt"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
