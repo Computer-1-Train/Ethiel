@@ -209,7 +209,12 @@ async function test() {
   await hub.download(`${published()}/tokenizer.ethtok`,publishedTok);
   await verifyLocalFile(publishedTok,manifest.tokenizer);
   const metrics=info(['eval','--tokenizer',tok,'--checkpoint',index,'--data',heldout]);
-  await summary(`Held-out ${series}/${phase} test (round ${result.round}): ${JSON.stringify(metrics)}`);
+  const report=`Held-out ${series}/${phase} test (round ${result.round}): ${JSON.stringify(metrics)}`;
+  await summary(report);
+  if(env.GITHUB_STEP_SUMMARY) {
+    console.log(`::notice title=Held-out model evaluation::${report}`);
+    console.log(`::notice title=Training validation::${JSON.stringify(result.validation)}`);
+  }
 }
 try {
   const action={plan,worker,finish,test}[mode]; check(action,'Expected plan, worker, finish or test');
