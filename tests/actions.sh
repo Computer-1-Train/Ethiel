@@ -190,3 +190,23 @@ WORKER=0 DATA_SHARD=0 "${h[@]}" worker | grep -F 'starting_step=1'
 "${h[@]}" test
 [[ $(find "$source_main" -type f | wc -l) -eq 1 ]]
 printf 'Source-range worker, resume, and separate evaluation passed with metadata-only publication\n'
+# Exercise the actual production profile route with tiny routed weights and no Hub traffic.
+export MODEL_CHANNEL=production MODEL_PROFILE=moe-wikipedia HF_STATE_REPO=tests/moe-model
+unset TRAIN_PUBLISH_STEPS
+export SERIES=moe-source-fixture ROUND=1 WINDOW=1 ROUNDS=1
+printf '\nexperts=4\nexperts_per_token=2\nrouter_aux=0.01\n' >> "$ETHIEL_CONFIG"
+"${h[@]}" plan | grep -F 'Fresh MoE initialization'
+WORKER=0 DATA_SHARD=0 ETHIEL_BINARY="$w/one-step" "${h[@]}" worker | grep -F 'routed_expert_slots='
+WORKER=1 DATA_SHARD=1 "${h[@]}" worker
+"${h[@]}" finish | grep -Fx 'next_window=2'
+export WINDOW=2
+"${h[@]}" plan | grep -F 'matrix={"include":[{"worker":0,"shard":0}]}'
+WORKER=0 DATA_SHARD=0 "${h[@]}" worker | grep -F 'starting_step=1'
+"${h[@]}" finish | grep -Fx 'next_round=0'
+"${h[@]}" test
+moe="$ETHIEL_TEST_HUB/model/$HF_STATE_REPO/main/models"
+"$b" inspect --tokenizer "$moe/tokenizer.ethtok" --checkpoint "$moe/model.safetensors.index.json" | grep -F 'experts=4 experts_per_token=2'
+export SERIES=moe-source-next WINDOW=1
+"${h[@]}" plan | grep -F 'Production bootstrap checkpoint: models/checkpoint.ethckpt'
+cmp "$moe/checkpoint.ethckpt" "$ETHIEL_TEST_HUB/model/$HF_STATE_REPO/main/checkpoints/$SERIES/pretrain/initial.ethckpt"
+printf 'Production MoE direct source, sparse checkpoint resume, indexed evaluation and continuation passed\n'

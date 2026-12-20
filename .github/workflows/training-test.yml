@@ -21,6 +21,11 @@ on:
         type: choice
         options: [experiment, production]
         default: experiment
+      model_profile:
+        description: Model architecture (Wikipedia MoE uses a fresh seed on the first stage)
+        type: choice
+        options: [dense, moe-wikipedia]
+        default: dense
       input_mode:
         description: Read original Parquet ranges (source) or legacy prepared files (sealed)
         type: choice
@@ -43,6 +48,7 @@ jobs:
     env:
       SERIES: ${{ inputs.series }}
       PHASE: ${{ inputs.phase }}
+      MODEL_PROFILE: ${{ inputs.model_profile || 'dense' }}
       ETHIEL_INPUT_MODE: ${{ inputs.input_mode || 'sealed' }}
       ETHIEL_DATASET: ${{ inputs.dataset || 'wikitext-2' }}
       MODEL_CHANNEL: ${{ inputs.channel || 'experiment' }}

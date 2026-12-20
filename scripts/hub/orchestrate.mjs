@@ -28,6 +28,9 @@ const hub=new Hub('model',target,branch), data=openInputStore(revision);
 const {repo:source,type:sourceType,prefix:sourcePrefix}=data.location;
 const production=flag('MODEL_CHANNEL','experiment')==='production';
 check(!production || phase==='pretrain','The production channel currently accepts pretraining only');
+const profile=flag('MODEL_PROFILE','dense')||'dense';
+check(['dense','moe-wikipedia'].includes(profile),'Unknown model profile');
+check(profile==='dense' || (production && phase==='pretrain' && env.ETHIEL_INPUT_MODE==='source'),'Wikipedia MoE requires the production channel and direct Parquet input');
 const root=`${production?'checkpoints':'runs'}/${series}/${phase}`;
 const productionCheckpoint='models/checkpoint.ethckpt';
 const pilotCheckpoint='runs/wikitext2-first-test-20261220/pretrain/round-0001/global.ethckpt';
@@ -104,7 +107,7 @@ function recordOffset(p,r) {
 async function head() {
   const plan=await hub.json(`${root}/plan.json`);
   check(plan && plan.source===source && (plan.sourceType??'dataset')===sourceType && (plan.sourcePrefix??'')===sourcePrefix && plan.revision===revision && plan.phase===phase && plan.strategy==='parameter-partitions-v2' &&
-    typeof plan.manifestSha256==='string' && (!production || plan.channel==='production'),"Missing or mismatched phase plan");
+    typeof plan.manifestSha256==='string' && (!production || plan.channel==='production') && (plan.modelProfile??'dense')===profile,"Missing or mismatched phase plan");
   return plan;
 }
 async function markers(p,r,assignments) {
@@ -114,14 +117,15 @@ async function markers(p,r,assignments) {
 }
 async function plan() {
   const r=value('ROUND',1,100,1), window=value('WINDOW',1,20,1);
-  const config=flag('ETHIEL_CONFIG',production?'configs/production-wikitext103.conf':`configs/actions-${phase}.conf`);
+  const config=flag('ETHIEL_CONFIG',profile==='moe-wikipedia'?'configs/production-wikipedia-moe.conf':production?'configs/production-wikitext103.conf':`configs/actions-${phase}.conf`);
   const git=execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
   const contents=await readFile(config,'utf8');
   const steps=integer(contents.match(/^\s*steps\s*=\s*(\d+)\s*(?:#.*)?$/m)?.[1],1,1000000,'steps');
   const {manifest,sha256}=await readManifest(data,phase);
   const desired={series,phase,source,sourceType,sourcePrefix,revision,git,config,steps,workers:value('WORKERS',2,20,20),rounds:value('ROUNDS',1,100,4),
     windows:value('MAX_WINDOWS',1,20,8), strategy:'parameter-partitions-v2', manifestSha256:sha256,
-    ...(manifest.schema===rangeSchema?{parquetSource:manifest.source}:{})};
+    ...(manifest.schema===rangeSchema?{parquetSource:manifest.source}:{}),
+    ...(profile!=='dense'?{modelProfile:profile}:{})};
   check(r<=desired.rounds && window<=desired.windows,'Round or window is outside the fixed plan');
   roundAllocation(desired,r,manifest);
   if(r>1) check(await hub.json(`${atRound(r-1)}/result.json`),'Previous round is not committed');
@@ -132,7 +136,15 @@ async function plan() {
     const live=current?null:await hub.json('models/result.json');
     const parent=current?current.parent:live?checkProductionHead(live):null;
     if(parent) check(parent.workers===desired.workers,'Production channel must keep the same number of owners');
-    const startOffset=parent?.revision===revision && parent.sourcePrefix===sourcePrefix?parent.samplesPerWorker:0;
+    const previousProfile=parent?.modelProfile??'dense';
+    check(profile!=='dense' || previousProfile==='dense','Refusing to replace a MoE production checkpoint with dense weights');
+    if(profile==='moe-wikipedia' && previousProfile==='dense' && !hub.local) {
+      check(parent?.series==='wikitext103-production-20261220' && parent.round>=10,
+        'The dense WikiText-103 production stage must finish before switching model architecture');
+      check(manifest.source?.repo==='wikimedia/wikipedia' && desired.workers===20,'Use the 20-shard English Wikipedia source manifest');
+    }
+    if(profile!=='dense') desired.initialization=parent && previousProfile===profile?'checkpoint':'fresh-moe';
+    const startOffset=previousProfile===profile && parent?.revision===revision && parent.sourcePrefix===sourcePrefix?parent.samplesPerWorker:0;
     Object.assign(desired,{channel:'production',batch,parent,startOffset});
     recordOffset(desired,r);
     if(!complete) await requireProductionParent(desired,r);
@@ -146,14 +158,18 @@ async function plan() {
     if(phase==='pretrain') {
       const tok=join(work,'tokenizer.ethtok'), base=join(work,'initial.ethckpt');
       await downloadTokenizer(data,manifest,tok);
-      if(production) {
+      if(production && desired.initialization!=='fresh-moe') {
         const seed=desired.parent?productionCheckpoint:pilotCheckpoint;
         await hub.download(seed,base);
         if(desired.parent) await verifyLocalFile(base,desired.parent.checkpoint);
         const meta=info(['inspect','--tokenizer',tok,'--checkpoint',base]);
-        check(meta.phase==='pretrain' && meta.optimizer==='0','Production seed must be canonical pretrained weights');
+        check(meta.phase==='pretrain' && meta.optimizer==='0' && (Number(meta.experts??1)>1)===(profile==='moe-wikipedia'),
+          'Production seed must be canonical pretrained weights with the selected architecture');
         await summary(`Production bootstrap checkpoint: ${seed} (step ${meta.step}).`);
-      } else run(['init','--tokenizer',tok,'--config',config,'--out',base]);
+      } else {
+        run(['init','--tokenizer',tok,'--config',config,'--out',base]);
+        if(desired.initialization==='fresh-moe') await summary('Fresh MoE initialization; the previous dense model is not the training seed.');
+      }
       files.push([await roundBase(1),base]);
     }
     await hub.publish(`Initialize ${series} ${phase}`,files,[`${root}/plan.json`,desired]);
@@ -245,9 +261,10 @@ async function finish() {
     const metrics=info(['eval',...t,'--checkpoint',global,'--data',validation]);
     result={series,phase,source,sourceType,sourcePrefix,revision,manifestSha256:p.manifestSha256,round:r,workers:p.workers,workerSteps:p.steps,validation:metrics};
     if(p.parquetSource) result.parquetSource=p.parquetSource;
+    if(p.modelProfile) Object.assign(result,{modelProfile:p.modelProfile,initialization:r===1?p.initialization:'checkpoint'});
     if(production) Object.assign(result,{channel:'production',git:p.git,
       checkpoint:await fileFacts(global),samplesPerWorker:recordOffset(p,r)+p.steps*p.batch,
-      previous:r===1?(p.parent?{series:p.parent.series,round:p.parent.round,checkpoint:p.parent.checkpoint}:pilotCheckpoint)
+      previous:r===1?(p.initialization==='fresh-moe'?null:p.parent?{series:p.parent.series,round:p.parent.round,checkpoint:p.parent.checkpoint}:pilotCheckpoint)
         :{series,round:r-1,checkpoint:(await hub.json(`${atRound(r-1)}/result.json`)).checkpoint}});
     // Production promotes every consolidated round. Experiments only export the final round.
     const files=[[`${dir}/global.ethckpt`,global]];
@@ -282,6 +299,7 @@ async function test() {
   check(!requested || /^[0-9a-f]{40}$/.test(requested),'Invalid model revision');
   const modelHub=requested?new Hub('model',target,requested):production?await hub.snapshotModel():hub;
   const result=await modelHub.json(`${published()}/result.json`);
+  check((result?.modelProfile??'dense')===profile,'Published model architecture does not match the requested profile');
   check(result && result.series===series && revision===result.revision && source===result.source && (result.sourcePrefix??'')===sourcePrefix && typeof result.manifestSha256==='string','Published result missing or dataset revision differs from the training plan');
   const index=join(work,'model.safetensors.index.json'), tok=join(work,'tokenizer.ethtok'), heldout=join(work,'test.ethdata');
   await modelHub.download(`${published()}/model.safetensors.index.json`,index);

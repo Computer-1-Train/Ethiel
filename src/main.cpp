@@ -148,9 +148,17 @@ void train(const std::string& cmd,Fields& f,const Tokenizer& tok,const std::stri
         double loss=0; model->zero_grad();
         for(auto idx:indices) loss+=model->loss(data.at(idx),true,1.f/float(count));
         auto g=update(*model,s.plan,step); s.step=step;
-        if(logs && (step%logs==0 || step==stop))
+        if(logs && (step%logs==0 || step==stop)) {
             std::cout<<std::setprecision(9)<<"train step="<<step<<" targets="<<count<<" nll="<<loss/count
-                     <<" lr="<<s.plan.rate(step)<<" grad_norm="<<g<<'\n'<<std::flush;
+                     <<" lr="<<s.plan.rate(step)<<" grad_norm="<<g;
+            if(model->c.moe()) {
+                const auto& routes=model->route_counts;
+                const auto extremes=std::minmax_element(routes.begin(),routes.end());
+                std::cout<<" routed_expert_slots="<<std::count_if(routes.begin(),routes.end(),[](auto n){return n>0;})
+                         <<" route_min="<<*extremes.first<<" route_max="<<*extremes.second;
+            }
+            std::cout<<'\n'<<std::flush;
+        }
         const bool timed=seconds && std::chrono::steady_clock::now()>=deadline;
         if(timed || step==stop || (saves && step%saves==0)) {
             if(partitioned) save_partition(out,*model,tok,s,partition,step<s.plan.steps);
@@ -283,7 +291,8 @@ int main(int argc,char** argv) {
                 std::cout<<"phase="<<name(l.state.phase)<<" step="<<l.state.step<<" optimizer="<<l.optimizer
                     <<" dataset="<<l.state.dataset<<" parameters="<<l.model->parameter_count()<<" context="<<c.context<<" vocab="<<c.vocab
                     <<" dim="<<c.dim<<" hidden="<<c.hidden<<" layers="<<c.layers<<" heads="<<c.heads
-                    <<" kv_heads="<<c.kv_heads<<" theta="<<c.theta<<" eps="<<c.eps<<" init_std="<<c.init_std<<'\n';
+                    <<" kv_heads="<<c.kv_heads<<" experts="<<c.experts<<" experts_per_token="<<c.experts_per_token
+                    <<" active_parameters="<<c.active_parameter_count()<<" router_aux="<<c.router_aux<<" theta="<<c.theta<<" eps="<<c.eps<<" init_std="<<c.init_std<<'\n';
             }
         }
     } catch(const std::exception& e) { std::cerr<<"error: "<<e.what()<<'\n'; return 1; }

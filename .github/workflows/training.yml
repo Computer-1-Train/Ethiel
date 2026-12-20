@@ -21,6 +21,11 @@ on:
         type: choice
         options: [experiment, production]
         default: experiment
+      model_profile:
+        description: Model architecture (Wikipedia MoE uses a fresh seed on the first stage)
+        type: choice
+        options: [dense, moe-wikipedia]
+        default: dense
       input_mode:
         description: Read original Parquet ranges (source) or legacy prepared files (sealed)
         type: choice
@@ -65,6 +70,7 @@ permissions:
 env:
   SERIES: ${{ inputs.series }}
   PHASE: ${{ inputs.phase }}
+  MODEL_PROFILE: ${{ inputs.model_profile || 'dense' }}
   ETHIEL_INPUT_MODE: ${{ inputs.input_mode || 'sealed' }}
   ETHIEL_DATASET: ${{ inputs.dataset || 'wikitext-2' }}
   MODEL_CHANNEL: ${{ inputs.channel || 'experiment' }}
@@ -180,11 +186,11 @@ jobs:
           if [[ "$NEXT_ROUND" == 0 ]]; then
             gh workflow run training-test.yml --ref "$REF_NAME" \
               -f series="$SERIES" -f phase="$PHASE" -f dataset_revision="$DATA_REVISION" \
-              -f input_mode="$ETHIEL_INPUT_MODE" -f dataset="$ETHIEL_DATASET" -f channel="$MODEL_CHANNEL" -f model_revision="$MODEL_REVISION"
+              -f model_profile="$MODEL_PROFILE" -f input_mode="$ETHIEL_INPUT_MODE" -f dataset="$ETHIEL_DATASET" -f channel="$MODEL_CHANNEL" -f model_revision="$MODEL_REVISION"
             exit
           fi
           gh workflow run training.yml --ref "$REF_NAME" \
             -f series="$SERIES" -f phase="$PHASE" -f dataset_revision="$DATA_REVISION" \
-            -f input_mode="$ETHIEL_INPUT_MODE" -f dataset="$ETHIEL_DATASET" -f channel="$MODEL_CHANNEL" \
+            -f model_profile="$MODEL_PROFILE" -f input_mode="$ETHIEL_INPUT_MODE" -f dataset="$ETHIEL_DATASET" -f channel="$MODEL_CHANNEL" \
             -f workers="$WORKERS" -f rounds="$ROUNDS" -f max_windows="$MAX_WINDOWS" \
             -f round="$NEXT_ROUND" -f window="$NEXT_WINDOW" -f source_sha="$SOURCE_SHA"

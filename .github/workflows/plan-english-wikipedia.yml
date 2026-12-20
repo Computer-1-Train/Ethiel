@@ -1,0 +1,88 @@
+name: Plan English Wikipedia MoE input
+on:
+  workflow_dispatch:
+    inputs:
+      source_revision:
+        description: Optional pinned wikimedia/wikipedia commit SHA
+        type: string
+  push:
+    branches: [arena/24f95dd9-ethiel]
+    paths: [.github/workflows/plan-english-wikipedia.yml]
+permissions:
+  contents: read
+jobs:
+  metadata-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      SOURCE_REVISION: ${{ inputs.source_revision }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Plan 20 exact-once article ranges from Parquet footers
+        run: |
+          npm ci --ignore-scripts --prefix scripts/hub
+          revision=${SOURCE_REVISION:-$(curl -fsSL --retry 3 https://huggingface.co/api/datasets/wikimedia/wikipedia | jq -er .sha)}
+          [[ $revision =~ ^[0-9a-f]{40}$ ]]
+          mkdir -p run/wikipedia-moe-plan
+          dir=run/wikipedia-moe-plan
+          jq -n --arg r "$revision" '{source:{repo:"wikimedia/wikipedia",revision:$r,column:"text"},prefix:"20231101.en",workers:20,context:256,heldOutRows:256}' > "$dir/source.json"
+          node scripts/hub/plan-source-ranges.mjs plan "$dir/source.json" "$dir/range-manifest.json"
+          stat=$(jq -c '{source:.source,files:(.files.train|length),parquetBytes:([.files.train[].bytes]|add),audit:.audit,rowsPerShard:(.training|map(.sourceRows)|[min,max])}' "$dir/range-manifest.json")
+          printf '::notice title=English Wikipedia metadata-only plan verified::%s\n' "$stat"
+          jq . "$dir/range-manifest.json" > "$dir/readable-manifest.json"
+      - name: Archive the manifest only (no corpus and no training dispatch)
+        uses: actions/upload-artifact@v4
+        with:
+          name: english-wikipedia-moe-range-plan
+          path: run/wikipedia-moe-plan/
+          if-no-files-found: error
+          retention-days: 14
+  cpu-preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      OMP_NUM_THREADS: '4'
+      OPENBLAS_NUM_THREADS: '4'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Exercise the 351M profile on synthetic data only (do not publish weights)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libopenblas-dev time
+          make -j4 BLAS=1
+          npm ci --ignore-scripts --prefix scripts/hub
+          work=$(mktemp -d "${RUNNER_TEMP}/ethiel-moe.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          node --input-type=module - "$work/tokenizer.ethtok" <<'JS'
+          import {openInputStore} from './scripts/hub/input-store.mjs';
+          import {readManifest,downloadTokenizer} from './scripts/hub/download-input.mjs';
+          const input=openInputStore('60e4ab33d6a7aefdf368f1b728aa1bf9e4c58dbc');
+          const {manifest}=await readManifest(input,'pretrain');
+          await downloadTokenizer(input,manifest,process.argv[2]);
+          JS
+          awk 'BEGIN {for(i=0;i<300;i++) printf "A synthetic line tests sparse expert routing. "; print ""}' > "$work/txt"
+          b=./build/ethiel
+          c=configs/production-wikipedia-moe.conf
+          t="$work/tokenizer.ethtok"
+          "$b" prepare --phase pretrain --context 256 --tokenizer "$t" --input "$work/txt" --out "$work/data.ethdata"
+          "$b" init --config "$c" --tokenizer "$t" --out "$work/base.ethckpt"
+          meta=$("$b" inspect --tokenizer "$t" --checkpoint "$work/base.ethckpt")
+          grep -F 'parameters=351085056' <<< "$meta"
+          grep -F 'active_parameters=77406720' <<< "$meta"
+          /usr/bin/time -f 'partition probe elapsed=%e s; peak RSS=%M KiB' -o "$work/timing" \
+            "$b" pretrain --config "$c" --tokenizer "$t" --data "$work/data.ethdata" \
+            --from "$work/base.ethckpt" --parts 20 --part 0 --round 1 --until 1 --out "$work/worker.ethpart"
+          "$b" partition-info --tokenizer "$t" --checkpoint "$work/worker.ethpart" | grep -F 'step=1 optimizer=1'
+          printf '::notice title=351M MoE synthetic CPU probe passed::%s\n' "$(cat "$work/timing")"
