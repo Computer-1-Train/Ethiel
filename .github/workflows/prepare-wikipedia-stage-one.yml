@@ -1,0 +1,38 @@
+name: Prepare English Wikipedia stage 1 (metadata only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [arena/7ee295b4-ethiel]
+    paths: [.github/workflows/prepare-wikipedia-stage-one.yml]
+permissions:
+  contents: read
+concurrency:
+  group: ethiel-wikipedia-stage-one-metadata
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate and publish only the stage-1 metadata
+        run: |
+          npm ci --ignore-scripts --prefix scripts/hub
+          dir="${RUNNER_TEMP}/ethiel-wikipedia-stage-one"
+          node scripts/hub/prepare-wikipedia-stage-one.mjs "$dir/report"
+          revision=$(jq -er .revision "$dir/report/report.json")
+          printf 'Prepared; training not started. Manifest commit: `%s`\n' "$revision" >> "$GITHUB_STEP_SUMMARY"
+      - name: Archive the stage ledger and read-back report
+        uses: actions/upload-artifact@v4
+        with:
+          name: wikipedia-stage-one-metadata-report
+          path: ${{ runner.temp }}/ethiel-wikipedia-stage-one/report/
+          if-no-files-found: error
+          retention-days: 14
