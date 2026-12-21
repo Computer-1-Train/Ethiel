@@ -1,9 +1,6 @@
 name: First Ethiel conversational SFT segment
 on:
   workflow_dispatch:
-  push:
-    branches: [arena/7ee295b4-ethiel]
-    paths: [.github/workflows/first-wikipedia-sft-pilot.yml]
 permissions:
   actions: read
   contents: read
