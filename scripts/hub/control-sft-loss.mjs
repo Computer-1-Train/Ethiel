@@ -6,7 +6,13 @@ import {check,datasetInfo,fileFacts,integer,verifyLocalFile} from './dataset-met
 
 const [dataArg,baseArg,configArg,runArg]=process.argv.slice(2);
 const bin='./build/ethiel';
-const run=(args)=>execFileSync(bin,args,{encoding:'utf8',stdio:['ignore','pipe','inherit'],maxBuffer:16*1024*1024});
+const run=(args)=>{
+  const telemetry=process.env.SFT_TIME_LOG;
+  const timing=telemetry?['-a','-o',telemetry,'-f',`${args[0]}\t%M\t%e`,bin]:[];
+  return execFileSync(telemetry?'/usr/bin/time':bin,[...timing,...args],{
+    encoding:'utf8',stdio:['ignore','pipe','inherit'],maxBuffer:16*1024*1024,
+  });
+};
 const fields=(s)=>Object.fromEntries(s.trim().split(/\s+/).filter(w=>w.includes('=')).map(w=>w.split('=')));
 const readJSON=async p=>JSON.parse(await readFile(p,'utf8'));
 async function atom(path,text) {await writeFile(`${path}.new`,text); await rename(`${path}.new`,path);}
