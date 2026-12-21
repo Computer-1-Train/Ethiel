@@ -1,0 +1,29 @@
+name: Archive final dense Ethiel-103-4 model
+on:
+  workflow_dispatch:
+  push:
+    branches: [arena/7ee295b4-ethiel]
+    paths: [.github/workflows/archive-wikitext103.yml]
+permissions:
+  contents: read
+concurrency:
+  group: archive-ethiel-103-4
+  cancel-in-progress: false
+jobs:
+  archive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Archive the immutable dense bundle and verify all copied bytes
+        run: |
+          make -j4
+          npm ci --ignore-scripts --prefix scripts/hub
+          node scripts/hub/archive-wikitext103.mjs
