@@ -16,7 +16,7 @@ concurrency:
 jobs:
   metadata-only:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 80
     env:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       REQUESTED_REVISION: ${{ inputs.source_revision }}
@@ -27,7 +27,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Scan page ID columns, build 20 filtered assignments, and verify metadata-only publication
+      - name: Join page IDs with authenticated, paced HTTP ranges and publish metadata only
         run: |
           npm ci --ignore-scripts --prefix scripts/hub
           STAGE_TWO_SOURCE_REVISION=${REQUESTED_REVISION:-$(curl -fsSL --retry 3 https://huggingface.co/api/datasets/answerdotai/enwiki | jq -er .sha)}

@@ -5,7 +5,7 @@ import {buildRangeManifest} from './plan-source-ranges.mjs';
 import {check,datasetRevision,digest,manifestName} from './dataset-metadata.mjs';
 import {readManifest} from './download-input.mjs';
 import {openInputStore} from './input-store.mjs';
-import {makeAssignments,readAssignedRows,readPageIds,filteredRangeSchema,rangeManifestLimit,validateRanges} from './source-ranges.mjs';
+import {makeAssignments,readAssignedRows,readPageIds,httpParquet,filteredRangeSchema,rangeManifestLimit,validateRanges} from './source-ranges.mjs';
 import {Hub} from './transport.mjs';
 
 const stageOneManifestRevision='131c6d3c7eb8b8a36ab0e7be400f3883fb93a987';
@@ -14,6 +14,41 @@ const source={repo:'answerdotai/enwiki',revision:process.env.STAGE_TWO_SOURCE_RE
 const env={...process.env,ETHIEL_INPUT_MODE:'source'}, path=`pretrain/${manifestName}`;
 const out=process.argv[2];
 let stage='load pinned manifests';
+
+// Reuse the authenticated Hugging Face resolver budget, never send credentials
+// to the signed download host, and pace all scanners sharing this job's IP/token.
+let nextStart=0, pausedUntil=0;
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function pacedRequest(url,options) {
+  const origin=new URL(url);
+  check(origin.origin==='https://huggingface.co','Unexpected source resolver');
+  for(let attempt=0;attempt<7;++attempt) {
+    const slot=Math.max(Date.now(),nextStart,pausedUntil);
+    nextStart=slot+125;
+    if(slot>Date.now()) await delay(slot-Date.now());
+    if(pausedUntil>Date.now()) await delay(pausedUntil-Date.now());
+    const headers={...options.headers,Authorization:`Bearer ${process.env.HF_TOKEN}`};
+    let res=await fetch(origin,{...options,headers,redirect:'manual'});
+    for(let redirects=0;[301,302,303,307,308].includes(res.status);++redirects) {
+      check(redirects<4,'Too many redirects for Parquet metadata');
+      const to=new URL(res.headers.get('location'),res.url||origin);
+      await res.body?.cancel();
+      check(to.protocol==='https:' && !to.username && !to.password,'Unexpected Parquet redirect');
+      res=await fetch(to,{...options,signal:AbortSignal.timeout(120000),redirect:'manual',
+        headers:to.origin===origin.origin?headers:options.headers});
+    }
+    if(res.status!==429 || attempt===6) return res;
+    const retry=res.headers.get('retry-after')??'', rate=res.headers.get('ratelimit')??'';
+    const rateSeconds=Number(rate.match(/(?:^|[;,])\s*t=(\d+)/)?.[1]??0);
+    const retryMs=/^\d+$/.test(retry)?1000*Number(retry):Math.max(0,Date.parse(retry)-Date.now())||0;
+    const wait=Math.min(310000,Math.max(retryMs,1000*rateSeconds,15000*2**attempt));
+    pausedUntil=Math.max(pausedUntil,Date.now()+wait);
+    await res.body?.cancel();
+    console.log(`Range service rate limit (${new URL(res.url||url).hostname}); waiting up to ${Math.ceil(wait/1000)}s`);
+    await delay(wait);
+  }
+}
+const idReader=(source,file)=>httpParquet(`https://huggingface.co/datasets/${source.repo}/resolve/${source.revision}/${file.path.split('/').map(encodeURIComponent).join('/')}`,file,pacedRequest);
 
 async function concurrent(items,n,fn) {
   let next=0;
@@ -24,7 +59,7 @@ async function concurrent(items,n,fn) {
 async function readIds(m,f,column) {
   const ids=new Float64Array(f.rows);
   let i=0;
-  for await(const id of readPageIds(m.source,f,column)) ids[i++]=id;
+  for await(const id of readPageIds(m.source,f,column,idReader)) ids[i++]=id;
   check(i===f.rows,`The page ID scan did not cover ${f.path}`);
   return ids;
 }
@@ -47,6 +82,7 @@ try {
   const priorFiles=[...prior.files.train,...prior.files.validation,...prior.files.test];
   const stageOne=new Set();
   stage='scan Stage 1 page IDs';
+  console.log(`Stage 1: ${priorFiles.length} files, ${priorFiles.reduce((n,f)=>n+f.groups.length,0)} row groups`);
   await concurrent(priorFiles,16,async f=>{for(const id of await readIds(prior,f,'id')) stageOne.add(id);});
   console.log(`Stage 1 exclusion set: ${stageOne.size} distinct page IDs, including both holdouts`);
   const candidateIds=[];
@@ -87,7 +123,7 @@ try {
   stage='probe filtered article ranges';
   await concurrent(entries,8,async entry=>{
     const r=entry.ranges[0]; let matches=0;
-    for await(const text of readAssignedRows(m,{ranges:[{...r,rowEnd:r.rowStart+1,groupEnd:r.groupStart+1}]})) {
+    for await(const text of readAssignedRows(m,{ranges:[{...r,rowEnd:r.rowStart+1,groupEnd:r.groupStart+1}]},idReader)) {
       check(typeof text==='string' && text.trim().length>0,'The selected article did not return prose'); ++matches;
     }
     check(matches===1,'Filtered range probe failed');
