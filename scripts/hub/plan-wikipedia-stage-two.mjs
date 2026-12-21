@@ -13,6 +13,7 @@ const stageOneModelRevision='a117ef098c4469416f840d8dc5b898e5794a3a5a';
 const source={repo:'answerdotai/enwiki',revision:process.env.STAGE_TWO_SOURCE_REVISION,column:'md'};
 const env={...process.env,ETHIEL_INPUT_MODE:'source'}, path=`pretrain/${manifestName}`;
 const out=process.argv[2];
+let stage='load pinned manifests';
 
 async function concurrent(items,n,fn) {
   let next=0;
@@ -41,14 +42,18 @@ try {
   const published=await new Hub('model',origin.location.repo,stageOneModelRevision).json('models/result.json');
   check(published?.series==='wikipedia-en-moe-stage01-block01' && published.round===10 && published.modelProfile==='moe-wikipedia',
     'Cannot verify the published Stage 1 MoE block');
+  stage='read candidate Parquet footers';
   const candidate=await buildRangeManifest({source,prefix:'data/articles',workers:20,heldOutRows:256,context:prior.context,tokenizer:prior.tokenizer});
   const priorFiles=[...prior.files.train,...prior.files.validation,...prior.files.test];
   const stageOne=new Set();
+  stage='scan Stage 1 page IDs';
   await concurrent(priorFiles,16,async f=>{for(const id of await readIds(prior,f,'id')) stageOne.add(id);});
   console.log(`Stage 1 exclusion set: ${stageOne.size} distinct page IDs, including both holdouts`);
   const candidateIds=[];
+  stage='scan candidate page IDs';
   await concurrent(candidate.files.train,12,async(f,i)=>{candidateIds[i]=await readIds(candidate,f,'page_id');});
   const accepted=new Set();
+  stage='verify filtered assignment';
   let excludedStageOneRows=0,excludedDuplicateRows=0,candidateRows=0;
   for(const [i,f] of candidate.files.train.entries()) {
     const ids=candidateIds[i];
@@ -79,6 +84,7 @@ try {
   }
   check(checked===accepted.size,'Not all eligible IDs were represented in the selection');
   const entries=[...m.training,m.validation,m.test];
+  stage='probe filtered article ranges';
   await concurrent(entries,8,async entry=>{
     const r=entry.ranges[0]; let matches=0;
     for await(const text of readAssignedRows(m,{ranges:[{...r,rowEnd:r.rowStart+1,groupEnd:r.groupStart+1}]})) {
@@ -99,6 +105,7 @@ try {
   await writeFile(join(out,'stage-two-manifest.json'),text);
   await writeFile(join(out,'campaign.json'),ledger);
   const files=[[path,text],[archived,text],[ledgerPath,ledger]];
+  stage='publish and read back metadata';
   const write=await store.publish('Prepare disjoint English Wikipedia stage 2 metadata only',files.map(([p,t])=>[p,new Blob([t])]));
   const revision=write?.commit?.oid;
   check(datasetRevision(revision),'Missing immutable metadata commit');
@@ -112,4 +119,8 @@ try {
     minRows:Math.min(...m.training.map(e=>e.sourceRows)),maxRows:Math.max(...m.training.map(e=>e.sourceRows)),trainingDispatched:false};
   await writeFile(join(out,'report.json'),JSON.stringify(report,null,2)+'\n');
   console.log(`::notice title=Stage 2 non-overlap verified::${JSON.stringify(report)}`);
-} catch(error) { console.error(error.message); process.exitCode=1; }
+} catch(error) {
+  const reason=`${stage}: ${error.message}`.replace(/%/g,'%25').replace(/\r/g,'%0D').replace(/\n/g,'%0A');
+  console.log(`::error title=Stage 2 metadata preparation failed::${reason}`);
+  process.exitCode=1;
+}

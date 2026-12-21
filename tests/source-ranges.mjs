@@ -5,7 +5,7 @@ import {createRequire} from 'node:module';
 import {Hub} from '../scripts/hub/transport.mjs';
 import {buildRangeManifest} from '../scripts/hub/plan-source-ranges.mjs';
 import {fileFacts} from '../scripts/hub/dataset-metadata.mjs';
-import {httpParquet, makeAssignments, readAssignedRows, sourceFooter, validateRanges} from '../scripts/hub/source-ranges.mjs';
+import {httpParquet, makeAssignments, readAssignedRows, readPageIds, filteredRangeSchema, sourceFooter, validateRanges} from '../scripts/hub/source-ranges.mjs';
 
 const require=createRequire(new URL('../scripts/hub/package.json',import.meta.url));
 const {parquetWriteFile}=await import(require.resolve('hyparquet-writer'));
@@ -23,7 +23,8 @@ async function mk(name,start,n) {
   const values=Array.from({length:n},(_,i)=>`Fixture row ${i+start}. ${'data '.repeat(30)}\n`);
   texts[name]=values;
   parquetWriteFile({filename:path,rowGroupSize:3,columnData:[{name:'text',data:values,type:'STRING'},
-    {name:'not_needed',data:values.map(s=>s.repeat(15)),type:'STRING'}]});
+    {name:'not_needed',data:values.map(s=>s.repeat(15)),type:'STRING'},
+    {name:'page_id',data:values.map((_,i)=>i+start+1),type:'INT32'}]});
   return {path:name,bytes:(await stat(path)).size};
 }
 const a=await mk('corpus/train-00000-of-00002.parquet',0,7);
@@ -66,3 +67,28 @@ for(const split of ['validation','test']) {
   assert.deepEqual(actual,texts[m.files[split][0].path]);
 }
 console.log('Parquet footer, byte range, exact row coverage, and hold-out tests passed');
+
+// Page IDs are scanned in Parquet order without reading article text. Preserve
+// sparse selected rows across group and file boundaries, never excluded rows.
+const ids=[];
+for await(const id of readPageIds(m.source,m.files.train[0],'page_id')) ids.push(id);
+assert.deepEqual(ids,[1,2,3,4,5,6,7]);
+const filtered=structuredClone(m);
+filtered.schema=filteredRangeSchema; filtered.heldOutRows=1;
+filtered.files.validation=[]; filtered.files.test=[];
+filtered.files.train[0].selected=Buffer.from([0b01011010]).toString('base64');
+filtered.files.train[1].selected=Buffer.from([0b00110101]).toString('base64');
+filtered.deduplication={method:'wikimedia-page-id',stageOneManifestRevision:'a'.repeat(40),stageOneManifestSha256:'b'.repeat(64),
+  stageOneDistinctIds:5,candidateRows:13,excludedStageOneRows:4,excludedDuplicateRows:1};
+Object.assign(filtered,makeAssignments(filtered.files,2,1));
+validateRanges(filtered,'pretrain');
+assert.deepEqual(filtered.training.map(x=>x.sourceRows),[3,3]);
+const selection=[];
+for(const entry of [...filtered.training,filtered.validation,filtered.test]) {
+  for await(const row of readAssignedRows(filtered,entry)) selection.push(row);
+}
+assert.deepEqual(selection,[1,3,4,6,7,9,11,12].map(i=>[...texts[a.path],...texts[b.path]][i]));
+const invalid=structuredClone(filtered); invalid.files.train[0].selected=Buffer.from([0b11011010]).toString('base64');
+assert.throws(()=>validateRanges(invalid,'pretrain'),/bitmap/);
+await writeFile(join(root,'ranges-filtered.json'),JSON.stringify(filtered));
+console.log('Filtered assignments preserve exactly the allowed rows across files and groups');
