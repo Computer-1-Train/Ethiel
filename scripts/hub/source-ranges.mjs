@@ -5,6 +5,8 @@ import {Hub, repoName} from './transport.mjs';
 import {check, datasetRevision, digest, hexHash, integer} from './dataset-metadata.mjs';
 
 export const rangeSchema='ethiel.source-ranges.v1';
+export const filteredRangeSchema='ethiel.source-ranges.v2';
+export const isRangeManifest=m=>[rangeSchema,filteredRangeSchema].includes(m?.schema);
 export const rangeManifestLimit=2*1024*1024;
 export const splits=['train','validation','test'];
 const sum=xs=>xs.reduce((a,b)=>a+b,0);
@@ -13,27 +15,41 @@ export function safeHubPath(p) {
   check(typeof p==='string' && p.length<=512 && p.split('/').every(s=>/^[\w.-]+$/.test(s)&&s!=='.'&&s!=='..'),'Invalid Hub file path');
   return p;
 }
+export function isSelected(mask,row) { return (mask[row>>3] & (1<<(row&7)))!==0; }
+function selectedRows(file) {
+  if(file.selected===undefined) return null;
+  check(typeof file.selected==='string','Missing source-row selection');
+  const mask=Buffer.from(file.selected,'base64');
+  check(mask.length===Math.ceil(file.rows/8) && mask.toString('base64')===file.selected &&
+    (file.rows%8===0 || mask.at(-1)<(1<<(file.rows%8))), 'Invalid row selection bitmap');
+  const rows=[];
+  for(let i=0;i<file.rows;++i) if(isSelected(mask,i)) rows.push(i);
+  return rows;
+}
 function fileRanges(files,start,end) {
   const result=[];
   let offset=0;
   for(const file of files) {
-    const first=Math.max(0,start-offset), last=Math.min(file.rows,end-offset);
+    const n=file.selectedRows?.length??file.rows;
+    const first=Math.max(0,start-offset), last=Math.min(n,end-offset);
     if(last>first) {
+      const rowStart=file.selectedRows?.[first]??first, rowEnd=(file.selectedRows?.[last-1]??(last-1))+1;
       let pos=0, groupStart=-1, groupEnd=0;
       for(const [i,n] of file.groups.entries()) {
-        if(pos<last && pos+n>first) {if(groupStart<0) groupStart=i; groupEnd=i+1;}
+        if(pos<rowEnd && pos+n>rowStart) {if(groupStart<0) groupStart=i; groupEnd=i+1;}
         pos+=n;
       }
-      result.push({path:file.path,rowStart:first,rowEnd:last,groupStart,groupEnd});
+      result.push({path:file.path,rowStart,rowEnd,groupStart,groupEnd});
     }
-    offset+=file.rows;
+    offset+=n;
     if(offset>=end) break;
   }
   return result;
 }
 export function makeAssignments(files,workers,heldOutRows) {
   integer(workers,2,20,'workers');
-  const [total,valid,test]=splits.map(s=>sum(files[s].map(f=>f.rows)));
+  files=Object.fromEntries(splits.map(s=>[s,files[s].map(f=>({...f,selectedRows:selectedRows(f)}))]));
+  const [total,valid,test]=splits.map(s=>sum(files[s].map(f=>f.selectedRows?.length??f.rows)));
   check([total,valid,test].every(Number.isSafeInteger),'Source row count is too large');
   const n=heldOutRows;
   check(n ? fits(n) && !valid && !test && total-2*n>=workers : total>=workers && valid>0 && test>0,
@@ -53,7 +69,7 @@ export function makeAssignments(files,workers,heldOutRows) {
       rowGap:Number(train%workers!==0),tokenBalance:'not-measured'}};
 }
 export function validateRanges(m,phase) {
-  check(m?.schema===rangeSchema && m.phase==='pretrain' && phase==='pretrain','Source-range manifests support pretraining only');
+  check(isRangeManifest(m) && m.phase==='pretrain' && phase==='pretrain','Source-range manifests support pretraining only');
   repoName(m.source?.repo);
   check(datasetRevision(m.source.revision) && /^[a-zA-Z_][\w-]*$/.test(m.source.column ?? ''),'Invalid pinned Parquet source');
   integer(m.context,2,100000,'context');
@@ -69,11 +85,19 @@ export function validateRanges(m,phase) {
       safeHubPath(f.path);
       check(f.path.endsWith('.parquet') && f.path>previous && !paths.has(f.path) && fits(f.bytes,9) && fits(f.rows) &&
         Array.isArray(f.groups) && f.groups.length>0 && f.groups.every(x=>fits(x)) && sum(f.groups)===f.rows,'Invalid or duplicate Parquet file metadata');
+      check(m.schema===filteredRangeSchema?typeof f.selected==='string':f.selected===undefined,'Incorrect row selection format');
       paths.add(f.path); previous=f.path;
     }
   }
   check(fits(m.heldOutRows,0),'Invalid hold-out size');
   const canonical=makeAssignments(m.files,m.training?.length,m.heldOutRows);
+  if(m.schema===filteredRangeSchema) {
+    const d=m.deduplication, picked=canonical.audit.trainingRows+canonical.audit.validationRows+canonical.audit.testRows;
+    check(d?.method==='wikimedia-page-id' && hexHash(d.stageOneManifestSha256) && datasetRevision(d.stageOneManifestRevision) &&
+      fits(d.stageOneDistinctIds) && fits(d.candidateRows) && fits(d.excludedStageOneRows,0) && fits(d.excludedDuplicateRows,0) &&
+      d.candidateRows===sum(m.files.train.map(f=>f.rows)) &&
+      picked+d.excludedStageOneRows+d.excludedDuplicateRows===d.candidateRows,'Inconsistent page ID audit');
+  }
   for(const k of ['training','validation','test','audit']) check(JSON.stringify(m[k])===JSON.stringify(canonical[k]),
     `Noncanonical ${k}: missing, duplicated, shifted, or overlapping source rows`);
   return m;
@@ -128,19 +152,48 @@ export async function sourceFooter(source,spec,reader=sourceFile) {
 export async function* readAssignedRows(m,entry,reader=sourceFile) {
   const files=new Map(splits.flatMap(s=>m.files[s]).map(f=>[f.path,f]));
   for(const x of entry.ranges) {
-    const {file,metadata,groups}=await sourceFooter(m.source,files.get(x.path),reader);
+    const spec=files.get(x.path);
+    const mask=spec.selected===undefined?null:Buffer.from(spec.selected,'base64');
+    const {file,metadata,groups}=await sourceFooter(m.source,spec,reader);
     let base=sum(groups.slice(0,x.groupStart));
     for(let i=x.groupStart;i<x.groupEnd;++i) {
       const rowStart=Math.max(base,x.rowStart), rowEnd=Math.min(base+groups[i],x.rowEnd);
+      base+=groups[i];
+      if(mask) {
+        let first=rowStart;
+        while(first<rowEnd && !isSelected(mask,first)) ++first;
+        if(first===rowEnd) continue;
+      }
       const rows=await parquetReadObjects({file,metadata,rowStart,rowEnd,columns:[m.source.column],
         includeRowIndex:true,compressors,geoparquet:false});
       check(rows.length===rowEnd-rowStart,`Unexpected row count in ${x.path}`);
       for(const [j,row] of rows.entries()) {
         const text=row[m.source.column];
         check(row[rowIndex]===rowStart+j && (typeof text==='string'||text===null),`Unexpected source row in ${x.path}`);
-        yield text??'';
+        if(!mask || isSelected(mask,rowStart+j)) yield text??'';
       }
-      base+=groups[i];
     }
+  }
+}
+
+// Scan only the stable page ID column, never the text column of either corpus.
+export async function* readPageIds(source,spec,column,reader=sourceFile) {
+  const {file,metadata,groups}=await sourceFooter(source,spec,reader);
+  const col=parquetSchema(metadata).children.find(c=>c.element.name===column);
+  check(col && ['BYTE_ARRAY','INT32','INT64'].includes(col.element.type),'Missing or unsupported page ID column');
+  let rowStart=0;
+  for(const groupRows of groups) {
+    const rowEnd=rowStart+groupRows;
+    const rows=await parquetReadObjects({file,metadata,rowStart,rowEnd,columns:[column],
+      includeRowIndex:true,compressors,geoparquet:false});
+    check(rows.length===groupRows,'Page ID scan omitted rows');
+    for(const [i,row] of rows.entries()) {
+      check(row[rowIndex]===rowStart+i,'Page ID scan row order changed');
+      const id=row[column];
+      check(['number','string','bigint'].includes(typeof id) && /^[1-9][0-9]*$/.test(String(id)) && fits(Number(id)),
+        'Missing or invalid stable Wikipedia page ID');
+      yield Number(id);
+    }
+    rowStart=rowEnd;
   }
 }

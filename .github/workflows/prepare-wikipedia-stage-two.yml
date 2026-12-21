@@ -1,0 +1,43 @@
+name: Prepare non-overlapping Wikipedia stage 2 metadata
+on:
+  workflow_dispatch:
+    inputs:
+      source_revision:
+        description: Optional immutable answerdotai/enwiki dataset commit
+        type: string
+  push:
+    branches: [arena/7ee295b4-ethiel]
+    paths: [.github/workflows/prepare-wikipedia-stage-two.yml]
+permissions:
+  contents: read
+concurrency:
+  group: ethiel-wikipedia-stage-two-metadata
+  cancel-in-progress: false
+jobs:
+  metadata-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      REQUESTED_REVISION: ${{ inputs.source_revision }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Scan page ID columns, build 20 filtered assignments, and publish metadata only
+        run: |
+          npm ci --ignore-scripts --prefix scripts/hub
+          STAGE_TWO_SOURCE_REVISION=${REQUESTED_REVISION:-$(curl -fsSL --retry 3 https://huggingface.co/api/datasets/answerdotai/enwiki | jq -er .sha)}
+          export STAGE_TWO_SOURCE_REVISION
+          node scripts/hub/plan-wikipedia-stage-two.mjs "$RUNNER_TEMP/stage-two"
+          jq . "$RUNNER_TEMP/stage-two/report.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Archive metadata and provenance, never corpus files
+        uses: actions/upload-artifact@v4
+        with:
+          name: wikipedia-stage-two-non-overlap-audit
+          path: ${{ runner.temp }}/stage-two/
+          if-no-files-found: error
+          retention-days: 14

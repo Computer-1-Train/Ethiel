@@ -5,7 +5,7 @@ import {spawn} from 'node:child_process';
 import {Readable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {Hub} from './transport.mjs';
-import {rangeManifestLimit, rangeSchema, readAssignedRows, validateRanges} from './source-ranges.mjs';
+import {rangeManifestLimit, isRangeManifest, readAssignedRows, validateRanges} from './source-ranges.mjs';
 import { openInputStore } from './input-store.mjs';
 import { check, digest, hexHash, manifestLimit, manifestName, phaseOK, datasetRevision, validateManifest,
   verifyLocalFile, allocationFor, integer, datasetInfo } from './dataset-metadata.mjs';
@@ -29,8 +29,8 @@ async function transfer(data,remote,local,facts) {
 }
 export async function downloadTokenizer(data,manifest,tok) {
   const t=manifest.tokenizer;
-  await transfer(manifest.schema===rangeSchema?new Hub('model',t.repo,t.revision):data,
-    manifest.schema===rangeSchema?t.path:t.file,tok,t);
+  await transfer(isRangeManifest(manifest)?new Hub('model',t.repo,t.revision):data,
+    isRangeManifest(manifest)?t.path:t.file,tok,t);
 }
 async function materializeRange(manifest,entry,tok,path,bin) {
   await mkdir(dirname(path),{recursive:true});
@@ -58,7 +58,7 @@ export async function downloadInput({data,manifest,role,shard,tok,path,bin}) {
   check(['worker','validation','test'].includes(role),'Expected worker, validation or test download');
   const entry=role==='worker'?manifest.training[integer(shard,0,manifest.training.length-1,'shard')]:manifest[role];
   await downloadTokenizer(data,manifest,tok);
-  const source=manifest.schema===rangeSchema;
+  const source=isRangeManifest(manifest);
   try {
     if(source) await materializeRange(manifest,entry,tok,path,bin);
     else await transfer(data,`${manifest.phase}/${entry.file}`,path,entry);

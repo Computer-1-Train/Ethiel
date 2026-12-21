@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { Hub, requireThat as check, repoName } from './transport.mjs';
 import { openInputStore, WIKITEXT_INPUT } from "./input-store.mjs";
 import { allocationFor, fileFacts, hexHash, verifyLocalFile } from "./dataset-metadata.mjs";
-import {rangeKey, rangeSchema} from './source-ranges.mjs';
+import {rangeKey, isRangeManifest} from './source-ranges.mjs';
 import { readManifest, downloadInput, downloadTokenizer } from "./download-input.mjs";
 
 const env=process.env;
@@ -74,7 +74,7 @@ async function roundBase(r) {
 }
 function roundAllocation(p,r,m) {
   check(m.training.length===p.workers,"Worker count must equal the number of files in the dataset manifest");
-  const direct=m.schema===rangeSchema;
+  const direct=isRangeManifest(m);
   return {schema:'ethiel.allocation.v1',series,phase,round:r,repository:source,sourceType,sourcePrefix,revision,manifestSha256:p.manifestSha256,
     ...(direct?{parquetSource:m.source}:{}),
     assignments:allocationFor(m,production?1:r).map(a=>{
@@ -124,7 +124,7 @@ async function plan() {
   const {manifest,sha256}=await readManifest(data,phase);
   const desired={series,phase,source,sourceType,sourcePrefix,revision,git,config,steps,workers:value('WORKERS',2,20,20),rounds:value('ROUNDS',1,100,4),
     windows:value('MAX_WINDOWS',1,20,8), strategy:'parameter-partitions-v2', manifestSha256:sha256,
-    ...(manifest.schema===rangeSchema?{parquetSource:manifest.source}:{}),
+    ...(isRangeManifest(manifest)?{parquetSource:manifest.source}:{}),
     ...(profile!=='dense'?{modelProfile:profile}:{})};
   check(r<=desired.rounds && window<=desired.windows,'Round or window is outside the fixed plan');
   roundAllocation(desired,r,manifest);
