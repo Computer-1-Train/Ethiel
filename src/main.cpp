@@ -14,6 +14,7 @@ void usage() {
 Usage: ethiel COMMAND [--key value ...]
   tokenizer --input text.txt --out tokenizer.ethtok [--vocab 512 --max-bytes 1048576 --min-count 2]
   prepare --phase pretrain|sft --tokenizer FILE --input FILE|- --out FILE [--context 100000]
+  filter-sft --tokenizer FILE [--context N]  (stdin to stdout; skips overlength conversations)
   pretrain --tokenizer FILE --data FILE --config FILE --out FILE [--from WEIGHTS] [training controls]
   finetune --tokenizer FILE --data FILE --from FILE --config FILE --out FILE [training controls]
   resume --tokenizer FILE --data FILE --from FILE --out FILE [training controls]
@@ -226,7 +227,7 @@ int main(int argc,char** argv) {
     try {
         if(argc<2 || std::string(argv[1])=="--help") { usage(); return 0; }
         std::string cmd=argv[1];
-        check(cmd=="tokenizer" || cmd=="prepare" || cmd=="pretrain" || cmd=="finetune" || cmd=="resume" ||
+        check(cmd=="tokenizer" || cmd=="prepare" || cmd=="filter-sft" || cmd=="pretrain" || cmd=="finetune" || cmd=="resume" ||
               cmd=="init" || cmd=="assemble" || cmd=="partition-info" || cmd=="shard-data" || cmd=="verify-shards" || cmd=="dataset-info" || cmd=="eval" || cmd=="export" || cmd=="inspect" || cmd=="generate" || cmd=="chat","unknown command: "+cmd);
         auto f=cli(argc,argv); U threads=number(take(f,"threads","0"));
 #ifdef _OPENMP
@@ -241,7 +242,16 @@ int main(int argc,char** argv) {
             std::cout<<"tokenizer: "<<out<<" vocab="<<tok.vocab()<<'\n'; return 0;
         }
         const auto tok_path=required(f,"tokenizer"); auto tok=Tokenizer::load(tok_path);
-        if(cmd=="prepare") {
+        if(cmd=="filter-sft") {
+            const auto context=number(take(f,"context","256")); unused(f);
+            check(context>=2 && context<=100000,"invalid SFT context");
+            for(std::string line;std::getline(std::cin,line);) {
+                if(!line.empty() && line.back()=='\r') line.pop_back();
+                if(!line.empty() && conversation(tok,parse_turns(line),false).tokens.size()<=size_t(context)+1)
+                    std::cout<<line<<'\n';
+            }
+            check(!std::cin.bad() && bool(std::cout),"failed to filter SFT lines");
+        } else if(cmd=="prepare") {
             auto source=required(f,"input"),out=required(f,"out"); auto phase=phase_of(required(f,"phase"));
             auto context=number(take(f,"context","100000")); unused(f); distinct(out,tok_path); if(source!="-") distinct(out,source);
             prepare(source,out,tok,phase,context); Dataset data(out,tok);
