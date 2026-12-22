@@ -1,0 +1,59 @@
+name: First Ethiel conversational SFT segment
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: ethiel-stage-one-first-sft-segment
+  cancel-in-progress: false
+jobs:
+  single-cpu-worker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      OMP_NUM_THREADS: '4'
+      OPENBLAS_NUM_THREADS: '4'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Fetch the verified prepared SFT splits
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '50906160454'
+          name: ethiel-smoltalk-sft-prepared
+          path: ${{ runner.temp }}/ethiel-sft-data
+      - name: Build the C++ CPU runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libopenblas-dev time
+          make -j4 BLAS=1
+          npm ci --ignore-scripts --prefix scripts/hub
+      - name: Fine-tune exactly one validation interval and pause
+        run: node scripts/hub/run-first-sft-pilot.mjs fit "$RUNNER_TEMP/ethiel-sft-data" "$RUNNER_TEMP/ethiel-sft-work"
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      - name: Persist the resumable optimizer and best candidate outside models/
+        run: node scripts/hub/run-first-sft-pilot.mjs persist "$RUNNER_TEMP/ethiel-sft-data" "$RUNNER_TEMP/ethiel-sft-work"
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      - name: Save loss curves, raw samples and resource metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ethiel-first-sft-segment-report
+          path: |
+            ${{ runner.temp }}/ethiel-sft-work/pilot/controller.json
+            ${{ runner.temp }}/ethiel-sft-work/pilot/runtime.tsv
+            ${{ runner.temp }}/ethiel-sft-work/pilot/loss.csv
+            ${{ runner.temp }}/ethiel-sft-work/pilot/loss.svg
+            ${{ runner.temp }}/ethiel-sft-work/pilot/report.json
+          if-no-files-found: warn
+      - name: Clean temporary model and data files
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/ethiel-sft-work" "$RUNNER_TEMP/ethiel-sft-data"

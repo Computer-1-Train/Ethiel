@@ -1,0 +1,32 @@
+name: Prepare Ethiel conversational fine-tuning data
+on:
+  workflow_dispatch:
+  push:
+    branches: [arena/7ee295b4-ethiel]
+    paths: [.github/workflows/prepare-smol-sft.yml]
+permissions:
+  contents: read
+jobs:
+  prepare-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Prepare three disjoint short-conversation splits, no training
+        run: |
+          make -j4
+          npm ci --ignore-scripts --prefix scripts/hub
+          node scripts/hub/prepare-smol-sft.mjs "$RUNNER_TEMP/ethiel-sft"
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ethiel-smoltalk-sft-prepared
+          path: ${{ runner.temp }}/ethiel-sft/
+          if-no-files-found: error
+          retention-days: 30

@@ -27,9 +27,9 @@ on:
         options: [dense, moe-wikipedia]
         default: dense
       input_mode:
-        description: Read original Parquet ranges (source) or legacy prepared files (sealed)
+        description: Choose sealed, single-source Parquet, or Stage 1B coherence
         type: choice
-        options: [sealed, source]
+        options: [sealed, source, coherence]
         default: sealed
       dataset_revision:
         description: Same immutable input-manifest commit SHA used to train the phase
@@ -37,6 +37,10 @@ on:
         type: string
       model_revision:
         description: Optional immutable Hugging Face model commit SHA
+        type: string
+        required: false
+      source_sha:
+        description: Immutable Git commit from the training workflow
         type: string
         required: false
 permissions:
@@ -61,6 +65,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:

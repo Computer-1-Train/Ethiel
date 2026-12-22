@@ -14,6 +14,8 @@ for phase in pretrain sft; do
         "$b" prepare "${t[@]}" --phase "$phase" --input "examples/$split.$ext" --out "$d/$split.ethdata" --context 64
     done
 done
+count=$("$b" pretrain-lengths "${t[@]}" < examples/pretrain.txt | awk '{sum+=$1} END {print sum}')
+"$b" dataset-info "${t[@]}" --data "$d/pretrain.ethdata" | grep -E " targets=$count "
 p=("${t[@]}" --data "$d/pretrain.ethdata")
 v=(--val "$d/pretrain-val.ethdata" --eval-every 0 --log-every 0)
 "$b" pretrain "${p[@]}" "${v[@]}" --config configs/tiny-pretrain.conf --out "$d/pre.ethckpt"

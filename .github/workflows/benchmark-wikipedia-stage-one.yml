@@ -1,0 +1,39 @@
+name: Benchmark Wikipedia Stage 1 checkpoint
+on:
+  workflow_dispatch:
+  push:
+    branches: [arena/7ee295b4-ethiel]
+    paths: [.github/workflows/benchmark-wikipedia-stage-one.yml]
+permissions:
+  contents: read
+jobs:
+  cpu-baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      OMP_NUM_THREADS: '4'
+      OPENBLAS_NUM_THREADS: '4'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build CPU runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libopenblas-dev time
+          make -j4 BLAS=1
+          npm ci --ignore-scripts --prefix scripts/hub
+      - name: Verify checkpoint, measure RAM and score four holdouts
+        run: node scripts/hub/benchmark-wikipedia-stage-one.mjs "$RUNNER_TEMP/stage-one-bench"
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      - name: Publish benchmark report only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wikipedia-stage-one-cpu-baseline
+          path: ${{ runner.temp }}/stage-one-bench/benchmark.json
+          if-no-files-found: warn

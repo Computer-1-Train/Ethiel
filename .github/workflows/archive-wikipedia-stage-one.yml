@@ -1,0 +1,28 @@
+name: Archive Wikipedia Stage 1 model
+on:
+  workflow_dispatch:
+  push:
+    branches: [arena/7ee295b4-ethiel]
+    paths: [.github/workflows/archive-wikipedia-stage-one.yml]
+permissions:
+  contents: read
+concurrency:
+  group: archive-ethiel-wikipedia-stage-one
+  cancel-in-progress: false
+jobs:
+  archive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify exact training token count and copy the full model bundle
+        run: |
+          npm ci --ignore-scripts --prefix scripts/hub
+          node scripts/hub/archive-wikipedia-stage-one.mjs
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}

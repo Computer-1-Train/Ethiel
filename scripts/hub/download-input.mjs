@@ -5,19 +5,21 @@ import {spawn} from 'node:child_process';
 import {Readable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {Hub} from './transport.mjs';
-import {rangeManifestLimit, rangeSchema, readAssignedRows, validateRanges} from './source-ranges.mjs';
+import {rangeManifestLimit, isRangeManifest, readAssignedRows, validateRanges} from './source-ranges.mjs';
+import {validateCoherence,materializeCoherence} from './prepare-language-coherence.mjs';
 import { openInputStore } from './input-store.mjs';
 import { check, digest, hexHash, manifestLimit, manifestName, phaseOK, datasetRevision, validateManifest,
   verifyLocalFile, allocationFor, integer, datasetInfo } from './dataset-metadata.mjs';
 
 export async function readManifest(data,phase,expected) {
   check(phaseOK(phase),'Expected phase pretrain or sft');
-  const blob=await data.blob(`${phase}/${manifestName}`);
+  const coherence=data.location.prefix==='inputs/language-coherence/v1';
+  const blob=await data.blob(coherence?`${phase}.json`:`${phase}/${manifestName}`);
   const source=data.location.prefix==='inputs/source-ranges';
-  check(blob && blob.size>0 && blob.size<=(source?rangeManifestLimit:manifestLimit),`Missing or invalid ${phase}/${manifestName}; prepare and upload a sealed dataset`);
+  check(blob && blob.size>0 && blob.size<=(source||coherence?rangeManifestLimit:manifestLimit),`Missing or invalid ${phase}/${manifestName}; prepare and upload a sealed dataset`);
   const text=await blob.text(), sha256=digest(text);
   if(expected!==undefined) check(hexHash(expected) && expected===sha256,'Dataset manifest differs from the pinned training plan');
-  return {manifest:(source?validateRanges:validateManifest)(JSON.parse(text),phase),sha256};
+  return {manifest:(coherence?validateCoherence:source?validateRanges:validateManifest)(JSON.parse(text),phase),sha256};
 }
 async function transfer(data,remote,local,facts) {
   const incoming=`${local}.incoming`;
@@ -29,8 +31,12 @@ async function transfer(data,remote,local,facts) {
 }
 export async function downloadTokenizer(data,manifest,tok) {
   const t=manifest.tokenizer;
-  await transfer(manifest.schema===rangeSchema?new Hub('model',t.repo,t.revision):data,
-    manifest.schema===rangeSchema?t.path:t.file,tok,t);
+  if(manifest.schema==='ethiel.language-mixture.v1') {
+    await transfer(new Hub('model',t.repo,t.revision),`${t.folder}/tokenizer.ethtok`,tok,t);
+    return;
+  }
+  await transfer(isRangeManifest(manifest)?new Hub('model',t.repo,t.revision):data,
+    isRangeManifest(manifest)?t.path:t.file,tok,t);
 }
 async function materializeRange(manifest,entry,tok,path,bin) {
   await mkdir(dirname(path),{recursive:true});
@@ -56,9 +62,14 @@ async function materializeRange(manifest,entry,tok,path,bin) {
 // The same downloader is used by the worker, validation, held-out test and CLI.
 export async function downloadInput({data,manifest,role,shard,tok,path,bin}) {
   check(['worker','validation','test'].includes(role),'Expected worker, validation or test download');
+  if(manifest.schema==='ethiel.language-mixture.v1') {
+    await downloadTokenizer(data,manifest,tok);
+    const result=await materializeCoherence(manifest,role==='worker'?`worker-${shard}`:role,path,tok,bin);
+    return {...result,file:role==='worker'?`worker-${shard}.ethdata`:`${role}.ethdata`};
+  }
   const entry=role==='worker'?manifest.training[integer(shard,0,manifest.training.length-1,'shard')]:manifest[role];
   await downloadTokenizer(data,manifest,tok);
-  const source=manifest.schema===rangeSchema;
+  const source=isRangeManifest(manifest);
   try {
     if(source) await materializeRange(manifest,entry,tok,path,bin);
     else await transfer(data,`${manifest.phase}/${entry.file}`,path,entry);
@@ -81,7 +92,7 @@ if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
     if(role==='worker') {
       const w=integer(WORKER,0,manifest.training.length-1,'WORKER');
       const r=integer(ROUND??'1',1,100,'ROUND');
-      shard=allocationFor(manifest,process.env.MODEL_CHANNEL==='production'?1:r)[w].shard;
+      shard=manifest.schema==='ethiel.language-mixture.v1'?w:allocationFor(manifest,process.env.MODEL_CHANNEL==='production'?1:r)[w].shard;
       if(DATA_SHARD!==undefined) check(integer(DATA_SHARD,0,manifest.training.length-1,'DATA_SHARD')===shard,'Worker/shard assignment mismatch');
     }
     const tok=join(out,'tokenizer.ethtok'), path=join(out,role==='worker'?'train.ethdata':`${role}.ethdata`);

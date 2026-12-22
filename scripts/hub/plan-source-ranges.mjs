@@ -19,7 +19,7 @@ async function discover(source,prefix) {
   const result={train:[],validation:[],test:[]};
   for await(const f of listFiles({repo:{type:'dataset',name:source.repo},revision:source.revision,path:prefix||undefined,recursive:false})) {
     if(f.type!=='file') continue;
-    const m=/^(train|validation|test)(?:-\d+-of-\d+)?\.parquet$/.exec(f.path.split('/').at(-1));
+    const m=/^(train|validation|test)(?:-\d+(?:-of-\d+)?)?\.parquet$/.exec(f.path.split('/').at(-1));
     if(m) result[m[1]].push({path:f.path,bytes:f.lfs?.size??f.size});
   }
   return result;

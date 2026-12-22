@@ -1,0 +1,31 @@
+name: Audit Cosmopedia v2 for CPU training
+on:
+  workflow_dispatch:
+  push:
+    branches: [arena/7ee295b4-ethiel]
+    paths: [.github/workflows/audit-cosmopedia.yml]
+permissions:
+  contents: read
+jobs:
+  audit-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Audit file inventory and count Ethiel tokens on ranged sample
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          make -j4
+          npm ci --ignore-scripts --prefix scripts/hub
+          node scripts/hub/audit-cosmopedia.mjs "$RUNNER_TEMP/cosmopedia-audit"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cosmopedia-v2-cpu-audit
+          path: ${{ runner.temp }}/cosmopedia-audit/report.json
+          if-no-files-found: error

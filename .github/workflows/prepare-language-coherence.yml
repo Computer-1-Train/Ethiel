@@ -1,0 +1,34 @@
+name: Prepare Ethiel coherence training datasets
+on:
+  workflow_dispatch:
+  push:
+    branches: [arena/7ee295b4-ethiel]
+    paths: [.github/workflows/prepare-language-coherence.yml]
+permissions:
+  contents: read
+concurrency:
+  group: ethiel-coherence-data-preparation
+  cancel-in-progress: false
+jobs:
+  metadata-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Prepare and prove two pinned datasets without running training
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          make -j4
+          npm ci --ignore-scripts --prefix scripts/hub
+          node scripts/hub/prepare-language-coherence.mjs plan "$RUNNER_TEMP/ethiel-coherence-manifests"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ethiel-language-coherence-manifests
+          path: ${{ runner.temp }}/ethiel-coherence-manifests/
+          if-no-files-found: error

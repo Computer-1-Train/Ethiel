@@ -27,9 +27,9 @@ on:
         options: [dense, moe-wikipedia]
         default: dense
       input_mode:
-        description: Read original Parquet ranges (source) or legacy prepared files (sealed)
+        description: Choose sealed, single-source Parquet, or the pinned Stage 1B coherence mix
         type: choice
-        options: [sealed, source]
+        options: [sealed, source, coherence]
         default: sealed
       dataset_revision:
         description: Immutable commit holding the input manifest
@@ -55,6 +55,10 @@ on:
         description: Start at 1; automatically incremented on handoff
         type: number
         default: 1
+      coherence_approval:
+        description: Enter START-STAGE-1B to authorize the coherence matrix only
+        type: string
+        required: false
       source_sha:
         description: Leave blank on first dispatch; populated on continuation
         type: string
@@ -94,6 +98,11 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       has_work: ${{ steps.plan.outputs.has_work }}
     steps:
+      - name: Require explicit Stage 1B approval
+        if: inputs.input_mode == 'coherence' && inputs.coherence_approval != 'START-STAGE-1B'
+        run: |
+          echo 'Stage 1B was not started. Set coherence_approval to START-STAGE-1B.'
+          exit 1
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.SOURCE_SHA }}
@@ -133,7 +142,19 @@ jobs:
           make -j4 BLAS=1
           npm ci --ignore-scripts --prefix scripts/hub
       - name: Train data shard and publish recovery state
-        run: node scripts/hub/orchestrate.mjs worker
+        shell: bash
+        run: |
+          logfile="$RUNNER_TEMP/ethiel-worker.log"
+          if node scripts/hub/orchestrate.mjs worker 2>&1 | tee "$logfile"; then exit 0; fi
+          diagnostics=$(grep -Ei '^(error:|Ethiel workflow:|Error:)' "$logfile" | tail -4 |
+            sed -E 's@https?://[^[:space:]]+@[redacted-url]@g' || true)
+          if [[ -n "$diagnostics" ]]; then
+            diagnostics=${diagnostics//'%'/'%25'}
+            diagnostics=${diagnostics//$'\r'/'%0D'}
+            diagnostics=${diagnostics//$'\n'/'%0A'}
+            printf '::error title=Ethiel worker diagnostics::%s\n' "$diagnostics"
+          fi
+          exit 1
         env:
           WORKER: ${{ matrix.worker }}
           DATA_SHARD: ${{ matrix.shard }}
@@ -169,7 +190,7 @@ jobs:
 
   dispatch:
     needs: consolidate
-    if: needs.consolidate.result == 'success' && (needs.consolidate.outputs.next_round != '0' || inputs.channel == 'production')
+    if: needs.consolidate.result == 'success' && (needs.consolidate.outputs.next_round != '0' || inputs.channel == 'production' || inputs.input_mode == 'coherence')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -181,16 +202,17 @@ jobs:
       NEXT_ROUND: ${{ needs.consolidate.outputs.next_round }}
       NEXT_WINDOW: ${{ needs.consolidate.outputs.next_window }}
       MODEL_REVISION: ${{ needs.consolidate.outputs.model_revision }}
+      COHERENCE_APPROVAL: ${{ inputs.coherence_approval }}
     steps:
       - run: |
           if [[ "$NEXT_ROUND" == 0 ]]; then
             gh workflow run training-test.yml --ref "$REF_NAME" \
               -f series="$SERIES" -f phase="$PHASE" -f dataset_revision="$DATA_REVISION" \
-              -f model_profile="$MODEL_PROFILE" -f input_mode="$ETHIEL_INPUT_MODE" -f dataset="$ETHIEL_DATASET" -f channel="$MODEL_CHANNEL" -f model_revision="$MODEL_REVISION"
+              -f model_profile="$MODEL_PROFILE" -f input_mode="$ETHIEL_INPUT_MODE" -f dataset="$ETHIEL_DATASET" -f channel="$MODEL_CHANNEL" -f model_revision="$MODEL_REVISION" -f source_sha="$SOURCE_SHA"
             exit
           fi
           gh workflow run training.yml --ref "$REF_NAME" \
             -f series="$SERIES" -f phase="$PHASE" -f dataset_revision="$DATA_REVISION" \
             -f model_profile="$MODEL_PROFILE" -f input_mode="$ETHIEL_INPUT_MODE" -f dataset="$ETHIEL_DATASET" -f channel="$MODEL_CHANNEL" \
             -f workers="$WORKERS" -f rounds="$ROUNDS" -f max_windows="$MAX_WINDOWS" \
-            -f round="$NEXT_ROUND" -f window="$NEXT_WINDOW" -f source_sha="$SOURCE_SHA"
+            -f round="$NEXT_ROUND" -f window="$NEXT_WINDOW" -f source_sha="$SOURCE_SHA" -f coherence_approval="$COHERENCE_APPROVAL"

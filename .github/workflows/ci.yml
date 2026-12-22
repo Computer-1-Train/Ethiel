@@ -26,3 +26,5 @@ jobs:
       - run: make -j2
       - run: npm ci --ignore-scripts --prefix scripts/hub
       - run: bash tests/actions.sh
+      - run: bash tests/sft-controller.sh
+      - run: bash tests/stage-one-b.sh
