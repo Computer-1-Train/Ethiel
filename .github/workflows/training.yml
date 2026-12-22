@@ -142,7 +142,19 @@ jobs:
           make -j4 BLAS=1
           npm ci --ignore-scripts --prefix scripts/hub
       - name: Train data shard and publish recovery state
-        run: node scripts/hub/orchestrate.mjs worker
+        shell: bash
+        run: |
+          logfile="$RUNNER_TEMP/ethiel-worker.log"
+          if node scripts/hub/orchestrate.mjs worker 2>&1 | tee "$logfile"; then exit 0; fi
+          diagnostics=$(grep -Ei '^(error:|Ethiel workflow:|Error:)' "$logfile" | tail -4 |
+            sed -E 's@https?://[^[:space:]]+@[redacted-url]@g' || true)
+          if [[ -n "$diagnostics" ]]; then
+            diagnostics=${diagnostics//'%'/'%25'}
+            diagnostics=${diagnostics//$'\r'/'%0D'}
+            diagnostics=${diagnostics//$'\n'/'%0A'}
+            printf '::error title=Ethiel worker diagnostics::%s\n' "$diagnostics"
+          fi
+          exit 1
         env:
           WORKER: ${{ matrix.worker }}
           DATA_SHARD: ${{ matrix.shard }}
