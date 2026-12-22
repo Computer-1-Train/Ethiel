@@ -1,3 +1,4 @@
+import {pathToFileURL} from 'node:url';
 // Immutable multi-source preparation: publish selections and hashes, not corpus or model files.
 import {listFiles} from '@huggingface/hub';
 import {parquetMetadataAsync,parquetReadObjects} from 'hyparquet';
@@ -216,8 +217,8 @@ async function plan(out) {
   const contents=names.map(([name,x])=>[name,JSON.stringify(x)+'\n']);
   for(const [name,text] of contents) await writeFile(join(out,name),text);
   phase='re-materialize one mixed assignment and the final SFT test';
-  await materialize(join(out,'pretrain.json'),'worker-0',join(work,'proof-pre.ethdata'));
-  await materialize(join(out,'sft.json'),'test',join(work,'proof-sft.ethdata'));
+  await materializeCoherence(pt,'worker-0',join(work,'proof-pre.ethdata'),tok);
+  await materializeCoherence(sft,'test',join(work,'proof-sft.ethdata'),tok);
   phase='publish and read back metadata only';
   const hub=new Hub('model',anchor.repo), head=await hub.snapshotModel();
   const current=await head.blob(`${namespace}/pretrain.json`);
@@ -228,17 +229,27 @@ async function plan(out) {
   for(const [name,text] of contents) check(digest(await (await snap.blob(`${namespace}/${name}`))?.text()??'')===digest(text),`Manifest mismatch: ${name}`);
   notice('Prepared Ethiel coherence corpora',{revision:rev,path:namespace,...report});
 }
-async function materialize(path,role,out) {
-  const m=JSON.parse(await readFile(path,'utf8'));
+export function validateCoherence(m,expected) {
   check(m.schema==='ethiel.language-mixture.v1' && ['pretrain','sft'].includes(m.phase) && m.context===(m.phase==='pretrain'?256:512),
     'Invalid language mixture manifest');
   check(JSON.stringify(m.sources)===JSON.stringify(sources),'Unexpected pinned source catalog');
+  check(m.phase===expected && m.tokenizer?.repo===anchor.repo && m.tokenizer?.revision===anchor.revision &&
+    m.tokenizer?.folder===anchor.folder && /^[a-f0-9]{64}$/.test(m.tokenizer.sha256),'Unexpected mixture tokenizer or phase');
+  const units=[m.validation,m.test,...(m.phase==='pretrain'?m.training:[m.train])];
+  if(m.phase==='pretrain') check(m.training.length===20 && m.training.every((u,i)=>u.worker===i),'Expected exactly twenty ordered mixture assignments');
+  check(units.every(x=>x?.spans?.length && /^[0-9]+$/.test(x.stats?.identity) &&
+    /^[a-f0-9]{64}$/.test(x.stats?.sha256) && [x.stats.records,x.stats.targets,x.stats.bytes].every(n=>Number.isSafeInteger(n)&&n>0)),
+    'Invalid mixture assignments or dataset facts');
+  auditSelections(units);
+  return m;
+}
+export async function materializeCoherence(m,role,out,tok,binary=bin) {
   const unit=role==='validation'||role==='test'||(role==='train'&&m.phase==='sft')?m[role]:
     m.phase==='pretrain'&&/^worker-\d+$/.test(role)?m.training[Number(role.slice(7))]:null;
   check(unit?.spans?.length,'Invalid data role');
   await mkdir(dirname(out),{recursive:true});
-  const tok=join(work,'tokenizer.ethtok'), facts=await tokenizer(tok), lines=[];
-  check(facts.sha256===m.tokenizer.sha256,'Tokenizer hash mismatch');
+  await verifyLocalFile(tok,m.tokenizer);
+  const lines=[];
   for(const r of unit.spans) {
     const b=Buffer.from(r.mask,'base64');
     check(b.length===Math.ceil((r.end-r.start)/8) && b.toString('base64')===r.mask,'Invalid row selection mask');
@@ -251,19 +262,29 @@ async function materialize(path,role,out) {
     }
     check(n===r.count,'Selected row count changed');
   }
-  const built=join(work,'verified.ethdata');
-  const result=await prepared(lines,tok,built,m.phase,m.context);
-  check(result.sha256===unit.stats.sha256 && result.targets===unit.stats.targets && result.records===unit.stats.records,
-    'Prepared files differ from the audited tokenization');
-  const {copyFile}=await import('node:fs/promises');
-  await copyFile(built,out,1); // COPYFILE_EXCL: never replace a training input accidentally.
-  console.log(JSON.stringify(result));
+  const temporary=await mkdtemp(join(dirname(out),'.mixture-'));
+  try {
+    const built=join(temporary,'verified.ethdata');
+    execFileSync(binary,['prepare','--phase',m.phase,'--context',String(m.context),'--input','-','--out',built,'--tokenizer',tok],
+      {input:lines.join('\n')+'\n',stdio:['pipe','ignore','inherit']});
+    const result={...datasetInfo(binary,tok,built),...await fileFacts(built)};
+    check(result.sha256===unit.stats.sha256 && result.targets===unit.stats.targets && result.records===unit.stats.records &&
+      result.identity===unit.stats.identity,'Prepared files differ from the audited tokenization');
+    const {copyFile}=await import('node:fs/promises');
+    await copyFile(built,out,1); // COPYFILE_EXCL
+    return result;
+  } finally { await rm(temporary,{recursive:true,force:true}); }
 }
-try {
+if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) try {
   const [mode,a,b,c]=process.argv.slice(2);
   check((mode==='plan'&&a)||(mode==='materialize'&&a&&b&&c),'Usage: prepare-language-coherence.mjs plan REPORT_DIR | materialize MANIFEST ROLE OUTPUT');
   work=await mkdtemp(join(tmpdir(),'ethiel-coherence-'));
-  if(mode==='plan') await plan(a); else await materialize(a,b,c);
+  if(mode==='plan') await plan(a);
+  else {
+    const m=JSON.parse(await readFile(a,'utf8')), tok=join(work,'tokenizer.ethtok');
+    validateCoherence(m,m.phase); await tokenizer(tok);
+    console.log(JSON.stringify(await materializeCoherence(m,b,c,tok)));
+  }
 } catch(e) {
   console.error(`::error title=Ethiel language mixture preparation failed::${phase}: ${e.message.split('\n')[0]}`);
   process.exitCode=1;

@@ -1,0 +1,31 @@
+name: Stage 1B read-only readiness
+on:
+  workflow_dispatch:
+  push:
+    branches: [arena/7ee295b4-ethiel]
+    paths: [.github/workflows/stage-one-b-readiness.yml]
+permissions:
+  contents: read
+jobs:
+  dry-run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify the pinned base, selected Parquet ranges, and exact matrix schedule
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          make -j4
+          npm ci --ignore-scripts --prefix scripts/hub
+          node scripts/hub/check-stage-one-b-readiness.mjs "$RUNNER_TEMP/stage-one-b-readiness.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ethiel-stage-one-b-readiness
+          path: ${{ runner.temp }}/stage-one-b-readiness.json
+          if-no-files-found: error

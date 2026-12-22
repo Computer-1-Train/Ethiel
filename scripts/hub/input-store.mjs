@@ -5,6 +5,7 @@ import { Hub, repoName } from './transport.mjs';
 export const WIKITEXT_INPUT = Object.freeze({type:'model',repo:'Nexuss0781/ethiel',prefix:'inputs/wikitext-2'});
 
 export function inputLocation(env=process.env) {
+  if(env.ETHIEL_INPUT_MODE==='coherence') return {...WIKITEXT_INPUT,prefix:'inputs/language-coherence/v1'};
   if(env.ETHIEL_INPUT_MODE==='source') return {...WIKITEXT_INPUT,prefix:'inputs/source-ranges'};
   const override=env.HF_INPUT_REPO?.trim();
   const name=env.ETHIEL_DATASET || 'wikitext-2';

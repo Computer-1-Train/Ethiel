@@ -172,16 +172,19 @@ State restore_partition(const std::string& path,Model& model,const Tokenizer& to
           "partition checkpoint does not match the worker, base, data or schedule");
     partition_payload(in,model,shard); return shard.state;
 }
-void assemble_partitions(const std::string& manifest,const std::string& out,Loaded& base,const Tokenizer& tok,Phase phase,U count,U round,U step) {
+void assemble_partitions(const std::string& manifest,const std::string& out,Loaded& base,const Tokenizer& tok,Phase phase,U count,U round,U step,const std::vector<U>& owner_steps) {
     check(!base.optimizer && step && round,"invalid assembly base or round");
+    check(owner_steps.empty() || (owner_steps.size()==count &&
+        std::ranges::all_of(owner_steps,[&](U x){return x>0 && x<=step;})),"invalid per-owner step schedule");
     auto in=input(manifest); std::string file; State result{}; std::set<U> ids; std::set<uint64_t> datasets;
     tensor_owners(*base.model,count); // Validate count before reading any partition.
     while(std::getline(in,file)) {
         check(!file.empty() && (!std::filesystem::exists(out) || !std::filesystem::equivalent(file,out)),"invalid or aliased partition path");
         auto part=input(file); auto shard=partition_header(part,tok); const auto& p=shard.partition;
         check(p.count==count && p.base==base.fingerprint && p.round==round && shard.state.phase==phase &&
-              shard.state.step==step && !shard.optimizer,"partition is unfinished or belongs to a different model, phase or round");
+              shard.state.step==(owner_steps.empty()?step:owner_steps.at(p.index)) && !shard.optimizer,"partition is unfinished or belongs to a different model, phase or round");
         check(ids.insert(p.index).second && datasets.insert(shard.state.dataset).second,"duplicate parameter partition or data shard");
+        if(!owner_steps.empty()) { shard.state.step=step; shard.state.plan.steps=step; }
         if(ids.size()==1) { result=shard.state; result.dataset=0; }
         else check(same_plan(result.plan,shard.state.plan),"partition training schedules differ");
         partition_payload(part,*base.model,shard);

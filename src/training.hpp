@@ -22,7 +22,7 @@ void freeze_except(Model&,const Partition&);
 void save_partition(const std::string&,Model&,const Tokenizer&,const State&,const Partition&,bool);
 PartitionState inspect_partition(const std::string&,const Tokenizer&);
 State restore_partition(const std::string&,Model&,const Tokenizer&,const State&,const Partition&);
-void assemble_partitions(const std::string& manifest,const std::string& out,Loaded& base,const Tokenizer&,Phase,U count,U round,U step);
+void assemble_partitions(const std::string& manifest,const std::string& out,Loaded& base,const Tokenizer&,Phase,U count,U round,U step,const std::vector<U>& owner_steps={});
 double update(Model&,const Plan&,U step);
 class Order {
     std::vector<size_t> order;

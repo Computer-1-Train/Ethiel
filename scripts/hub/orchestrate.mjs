@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { appendFile, mkdtemp, readFile, readdir, rm, mkdir, copyFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, readdir, rm, mkdir, copyFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Hub, requireThat as check, repoName } from './transport.mjs';
@@ -7,6 +7,8 @@ import { openInputStore, WIKITEXT_INPUT } from "./input-store.mjs";
 import { allocationFor, fileFacts, hexHash, verifyLocalFile } from "./dataset-metadata.mjs";
 import {rangeKey, isRangeManifest} from './source-ranges.mjs';
 import { readManifest, downloadInput, downloadTokenizer } from "./download-input.mjs";
+
+import {stageOneB,stageOneBSchedule,stageOneBWindow} from './stage-one-b.mjs';
 
 const env=process.env;
 const flag=(key, fallback)=>env[key] ?? fallback;
@@ -27,10 +29,16 @@ check(/^[0-9a-f]{40}$/.test(revision),'DATA_REVISION must be an immutable Huggin
 const hub=new Hub('model',target,branch), data=openInputStore(revision);
 const {repo:source,type:sourceType,prefix:sourcePrefix}=data.location;
 const production=flag('MODEL_CHANNEL','experiment')==='production';
+const coherence=env.ETHIEL_INPUT_MODE==='coherence';
+const sequential=production||coherence;
 check(!production || phase==='pretrain','The production channel currently accepts pretraining only');
 const profile=flag('MODEL_PROFILE','dense')||'dense';
 check(['dense','moe-wikipedia'].includes(profile),'Unknown model profile');
-check(profile==='dense' || (production && phase==='pretrain' && env.ETHIEL_INPUT_MODE==='source'),'Wikipedia MoE requires the production channel and direct Parquet input');
+check(profile==='dense' || (production && phase==='pretrain' && env.ETHIEL_INPUT_MODE==='source') || coherence,
+  'Wikipedia MoE requires the appropriate direct-Parquet training mode');
+if(coherence) check(!production && profile==='moe-wikipedia' && phase==='pretrain' &&
+  series===stageOneB.series && revision===stageOneB.datasetRevision && target===stageOneB.modelRepo && branch==='main',
+  'Stage 1B requires the pinned coherence corpus, isolated series, and archived MoE profile');
 const root=`${production?'checkpoints':'runs'}/${series}/${phase}`;
 const productionCheckpoint='models/checkpoint.ethckpt';
 const pilotCheckpoint='runs/wikitext2-first-test-20261220/pretrain/round-0001/global.ethckpt';
@@ -72,12 +80,23 @@ async function roundBase(r) {
   const round=integer(result.round,1,100,'pretraining round');
   return `runs/${series}/pretrain/round-${String(round).padStart(4,'0')}/global.ethckpt`;
 }
+async function downloadRoundBase(r,to) {
+  if(coherence && r===1) {
+    await new Hub('model',stageOneB.modelRepo,stageOneB.modelRevision).download(stageOneB.modelPath,to);
+    await verifyLocalFile(to,stageOneB.checkpoint);
+  } else {
+    await hub.download(await roundBase(r),to);
+    if(sequential && r>1) await verifyLocalFile(to,(await hub.json(`${atRound(r-1)}/result.json`)).checkpoint);
+  }
+}
 function roundAllocation(p,r,m) {
   check(m.training.length===p.workers,"Worker count must equal the number of files in the dataset manifest");
   const direct=isRangeManifest(m);
   return {schema:'ethiel.allocation.v1',series,phase,round:r,repository:source,sourceType,sourcePrefix,revision,manifestSha256:p.manifestSha256,
     ...(direct?{parquetSource:m.source}:{}),
-    assignments:allocationFor(m,production?1:r).map(a=>{
+    assignments:coherence?m.training.map((e,w)=>({worker:w,shard:w,file:`worker-${w}.ethdata`,
+      identity:e.stats.identity,records:e.stats.records,targets:e.stats.targets,...stageOneBWindow(e.stats.records,p.rounds,r)})):
+      allocationFor(m,production?1:r).map(a=>{
       const e=m.training[a.shard];
       return {worker:a.worker,shard:a.shard,file:e.file,...(direct?{rangeKey:rangeKey(e),sourceRows:e.sourceRows,ranges:e.ranges}
         :{identity:e.identity,records:e.records,targets:e.targets})};
@@ -96,9 +115,11 @@ function validateMarker(m,p,r,a) {
   const datasetMatches=a.rangeKey?m?.rangeKey===a.rangeKey && /^\d+$/.test(m.dataset??'') &&
     Number.isSafeInteger(m.weight) && Number.isSafeInteger(m.records) && m.records>0 && m.weight>=m.records
     :m?.weight===a.targets && m?.dataset===a.identity;
+  const steps=a.steps??p.steps, offset=coherence?a.recordOffset:production?recordOffset(p,r):null;
   check(m && m.round===r && m.worker===a.worker && m.dataShard===a.shard && m.phase===phase && m.series===series &&
-    m.revision===revision && m.manifestSha256===p.manifestSha256 && Number.isInteger(m.step) && m.step>0 && m.step<=p.steps &&
-    datasetMatches && m.done===(m.step===p.steps) && (!production || m.recordOffset===recordOffset(p,r)),"Invalid or mismatched worker marker");
+    m.revision===revision && m.manifestSha256===p.manifestSha256 && Number.isInteger(m.step) && m.step>0 && m.step<=steps &&
+    datasetMatches && m.done===(m.step===steps) && (offset===null || m.recordOffset===offset) &&
+    (!coherence || m.records===a.records && m.plannedSteps===a.steps),"Invalid or mismatched worker marker");
   return m;
 }
 function recordOffset(p,r) {
@@ -107,7 +128,7 @@ function recordOffset(p,r) {
 async function head() {
   const plan=await hub.json(`${root}/plan.json`);
   check(plan && plan.source===source && (plan.sourceType??'dataset')===sourceType && (plan.sourcePrefix??'')===sourcePrefix && plan.revision===revision && plan.phase===phase && plan.strategy==='parameter-partitions-v2' &&
-    typeof plan.manifestSha256==='string' && (!production || plan.channel==='production') && (plan.modelProfile??'dense')===profile,"Missing or mismatched phase plan");
+    typeof plan.manifestSha256==='string' && (!coherence || plan.channel==='coherence-candidate') && (!production || plan.channel==='production') && (plan.modelProfile??'dense')===profile,"Missing or mismatched phase plan");
   return plan;
 }
 async function markers(p,r,assignments) {
@@ -117,7 +138,7 @@ async function markers(p,r,assignments) {
 }
 async function plan() {
   const r=value('ROUND',1,100,1), window=value('WINDOW',1,20,1);
-  const config=flag('ETHIEL_CONFIG',profile==='moe-wikipedia'?'configs/production-wikipedia-moe.conf':production?'configs/production-wikitext103.conf':`configs/actions-${phase}.conf`);
+  const config=coherence?stageOneB.config:flag('ETHIEL_CONFIG',profile==='moe-wikipedia'?'configs/production-wikipedia-moe.conf':production?'configs/production-wikitext103.conf':`configs/actions-${phase}.conf`);
   const git=execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
   const contents=await readFile(config,'utf8');
   const steps=integer(contents.match(/^\s*steps\s*=\s*(\d+)\s*(?:#.*)?$/m)?.[1],1,1000000,'steps');
@@ -126,6 +147,14 @@ async function plan() {
     windows:value('MAX_WINDOWS',1,20,8), strategy:'parameter-partitions-v2', manifestSha256:sha256,
     ...(isRangeManifest(manifest)?{parquetSource:manifest.source}:{}),
     ...(profile!=='dense'?{modelProfile:profile}:{})};
+  if(coherence) {
+    const batch=integer(contents.match(/^\s*batch\s*=\s*(\d+)\s*$/m)?.[1],1,1,'Stage 1B batch');
+    const warmup=integer(contents.match(/^\s*warmup\s*=\s*(\d+)\s*$/m)?.[1],0,steps,'Stage 1B warmup');
+    check(desired.workers===20,'Stage 1B requires twenty tensor owners');
+    const schedule=stageOneBSchedule(manifest,steps,warmup);
+    Object.assign(desired,{channel:'coherence-candidate',batch,rounds:schedule.rounds,
+      initialization:'archived-stage-one',parent:stageOneB,recordCounts:schedule.records});
+  }
   check(r<=desired.rounds && window<=desired.windows,'Round or window is outside the fixed plan');
   roundAllocation(desired,r,manifest);
   if(r>1) check(await hub.json(`${atRound(r-1)}/result.json`),'Previous round is not committed');
@@ -155,7 +184,8 @@ async function plan() {
     if(phase==='sft') check(await hub.json(`${published('pretrain')}/result.json`),'SFT needs a published pretraining run under the same series');
     await hub.ensureTracking();
     const files=[];
-    if(phase==='pretrain') {
+    if(coherence) await summary(`Bootstrap uses the pinned, SHA-256-verified Stage 1 archive at ${stageOneB.modelRevision}. No model is promoted.`);
+    if(phase==='pretrain' && !coherence) {
       const tok=join(work,'tokenizer.ethtok'), base=join(work,'initial.ethckpt');
       await downloadTokenizer(data,manifest,tok);
       if(production && desired.initialization!=='fresh-moe') {
@@ -192,13 +222,17 @@ async function worker() {
   const tok=join(work,'tokenizer.ethtok'), dataset=join(work,'shard.ethdata');
   const base=join(work,'base.ethckpt'), checkpoint=join(work,'worker.ethpart');
   const entry=await downloadInput({data,manifest,role:'worker',shard:assigned.shard,tok,path:dataset,bin});
-  await hub.download(await roundBase(r),base);
-  if(production && r>1) await verifyLocalFile(base,(await hub.json(`${atRound(r-1)}/result.json`)).checkpoint);
+  await downloadRoundBase(r,base);
   const t=['--tokenizer',tok], d=[...t,'--data',dataset];
-  const weight=entry.targets;
-  const args=[phase==='sft'?'finetune':'pretrain','--config',p.config,'--seed-offset',String(production?0:r-1),
+  const weight=entry.targets, steps=assigned.steps??p.steps;
+  let config=p.config;
+  if(coherence) {
+    config=join(work,'worker.conf');
+    await writeFile(config,(await readFile(p.config,'utf8')).replace(/^steps=\d+$/m,`steps=${steps}`));
+  }
+  const args=[phase==='sft'?'finetune':'pretrain','--config',config,'--seed-offset',String(sequential?0:r-1),
     '--from',base,'--parts',String(p.workers),'--part',String(w),'--round',String(r)];
-  if(production) args.push('--record-offset',String(recordOffset(p,r)));
+  if(sequential) args.push('--record-offset',String(coherence?assigned.recordOffset:recordOffset(p,r)));
   let step=state?.step ?? 0;
   if(state) {
     check(state.dataset===entry.identity && state.weight===weight && (!assigned.rangeKey || state.records===entry.records),'Worker data changed since checkpoint');
@@ -206,28 +240,29 @@ async function worker() {
     const recovered=info(['partition-info',...t,'--checkpoint',checkpoint]);
     check(Number(recovered.step)===step && recovered.optimizer==='1','Partition checkpoint and marker disagree');
   }
-  const interval=production?value('TRAIN_PUBLISH_STEPS',1,1000000,1000):p.steps;
-  while(step<p.steps) {
+  const interval=sequential?value('TRAIN_PUBLISH_STEPS',1,1000000,coherence?250:1000):steps;
+  while(step<steps) {
     const remaining=budget-Math.floor((Date.now()-started)/1000);
     if(remaining<=0 && step>(state?.step ?? 0)) return; // a recoverable checkpoint was just published
     check(remaining>0,'Input transfer exhausted the worker budget');
-    const until=Math.min(p.steps,(Math.floor(step/interval)+1)*interval);
+    const until=Math.min(steps,(Math.floor(step/interval)+1)*interval);
     const recovery=step?['--recover',checkpoint]:[];
     run([...args,...recovery,...d,'--out',checkpoint,'--until',String(until),'--seconds',String(remaining),
       '--save-every',production?'250':'25','--log-every',production?'100':'5']);
     const saved=info(['partition-info',...t,'--checkpoint',checkpoint]);
     step=integer(saved.step,step+1,until,'partition checkpoint step');
-    const done=step===p.steps;
+    const done=step===steps;
     check(Number(saved.part)===w && Number(saved.parts)===p.workers && Number(saved.round)===r &&
       saved.dataset===entry.identity && saved.optimizer===(done?'0':'1'),'Unexpected partition output');
     const marker={series,phase,revision,round:r,worker:w,dataShard:assigned.shard,manifestSha256:p.manifestSha256,step,done,weight,dataset:entry.identity};
     if(assigned.rangeKey) Object.assign(marker,{rangeKey:assigned.rangeKey,records:entry.records});
     if(production) marker.recordOffset=recordOffset(p,r);
+    if(coherence) Object.assign(marker,{recordOffset:assigned.recordOffset,plannedSteps:steps,records:entry.records});
     await hub.publish(`${series} ${phase} round ${r} partition ${w} step ${step}`,
       [[`${dir}/checkpoint.ethpart`,checkpoint]],[`${dir}/state.json`,marker]);
-    console.log(`Checkpoint stored: worker=${w} shard=${assigned.shard} step=${step}/${p.steps}`);
-    if(done || step<until || !production) {
-      await summary(`Partition ${w} (${entry.file}, ${entry.records} records, ${entry.targets} targets): ${step}/${p.steps} updates (${done?'complete; owned tensors stored':'paused; owned tensors and optimizer stored'}).`);
+    console.log(`Checkpoint stored: worker=${w} shard=${assigned.shard} step=${step}/${steps}`);
+    if(done || step<until || !sequential) {
+      await summary(`Partition ${w} (${entry.file}, ${entry.records} records, ${entry.targets} targets): ${step}/${steps} updates (${done?'complete; owned tensors stored':'paused; owned tensors and optimizer stored'}).`);
       break;
     }
   }
@@ -248,7 +283,7 @@ async function finish() {
     const tok=join(work,'tokenizer.ethtok'), validation=join(work,'validation.ethdata');
     await downloadInput({data,manifest:inputMetadata,role:'validation',tok,path:validation,bin});
     const t=['--tokenizer',tok], manifest=join(work,'partitions.txt'), global=join(work,'global.ethckpt');
-    const base=join(work,'base.ethckpt'); await hub.download(await roundBase(r),base);
+    const base=join(work,'base.ethckpt'); await downloadRoundBase(r,base);
     for(const m of entries) {
       const file=join(work,`worker-${m.worker}.ethpart`);
       await hub.download(`${workerPath(r,m.worker)}/checkpoint.ethpart`,file);
@@ -256,8 +291,9 @@ async function finish() {
       check(Number(shard.part)===m.worker && shard.dataset===m.dataset,'Completed checkpoint does not match the assigned shard');
       await appendFile(manifest,`${file}\n`);
     }
+    const ownerSteps=assignments.map(a=>a.steps??p.steps), maxSteps=Math.max(...ownerSteps);
     run(['assemble',...t,'--base',base,'--manifest',manifest,'--phase',phase,'--parts',String(p.workers),
-      '--round',String(r),'--step',String(p.steps),'--out',global]);
+      '--round',String(r),'--step',String(maxSteps),'--out',global,...(coherence?['--owner-steps',ownerSteps.join(',')]:[])]);
     const metrics=info(['eval',...t,'--checkpoint',global,'--data',validation]);
     result={series,phase,source,sourceType,sourcePrefix,revision,manifestSha256:p.manifestSha256,round:r,workers:p.workers,workerSteps:p.steps,validation:metrics};
     if(p.parquetSource) result.parquetSource=p.parquetSource;
@@ -266,9 +302,13 @@ async function finish() {
       checkpoint:await fileFacts(global),samplesPerWorker:recordOffset(p,r)+p.steps*p.batch,
       previous:r===1?(p.initialization==='fresh-moe'?null:p.parent?{series:p.parent.series,round:p.parent.round,checkpoint:p.parent.checkpoint}:pilotCheckpoint)
         :{series,round:r-1,checkpoint:(await hub.json(`${atRound(r-1)}/result.json`)).checkpoint}});
-    // Production promotes every consolidated round. Experiments only export the final round.
+    if(coherence) Object.assign(result,{channel:'coherence-candidate',checkpoint:await fileFacts(global),workerSteps:ownerSteps,
+      recordsConsumed:assignments.reduce((n,a)=>n+a.recordOffset+a.steps,0),exactFirstPass:r===p.rounds,
+      previous:r===1?stageOneB.modelRevision:`${atRound(r-1)}/global.ethckpt`});
+    // Stage 1B retains an internal native base for later SFT. No indexed promotion here.
+    // Production promotes every consolidated round. Legacy experiments export the final round.
     const files=[[`${dir}/global.ethckpt`,global]];
-    if(production || r===p.rounds) {
+    if(!coherence && (production || r===p.rounds)) {
       const bundle=join(work,'bundle'); await mkdir(bundle);
       run(['export',...t,'--checkpoint',global,'--out',join(bundle,'model.safetensors.index.json'),'--shard-count',String(p.workers)]);
       await copyFile(tok,join(bundle,'tokenizer.ethtok'));
@@ -292,12 +332,35 @@ async function finish() {
     }
   }
   await summary(`Round ${r}/${p.rounds} consolidated. Validation: ${JSON.stringify(result.validation)}`);
+  if(coherence && r===p.rounds) {
+    const pinned=await hub.snapshotModel();
+    const final=await pinned.json(`${dir}/result.json`);
+    check(sameParent(final,result) && final.exactFirstPass,'Stage 1B final candidate read-back failed');
+    if(!hub.local) await output('model_revision',pinned.revision);
+    console.log(`::notice title=Stage 1B candidate finished::${dir}/global.ethckpt, ${result.recordsConsumed} records; not promoted.`);
+  }
   await output('next_round',r<p.rounds?r+1:0); await output('next_window',r<p.rounds?1:0);
 }
 async function test() {
   const requested=flag('MODEL_REVISION','');
   check(!requested || /^[0-9a-f]{40}$/.test(requested),'Invalid model revision');
   const modelHub=requested?new Hub('model',target,requested):production?await hub.snapshotModel():hub;
+  if(coherence) {
+    check(requested,'Stage 1B evaluation requires a pinned candidate revision');
+    const saved=await modelHub.json(`${root}/plan.json`);
+    const last=integer(saved?.rounds,1,100,'Stage 1B final round');
+    const result=await modelHub.json(`${atRound(last)}/result.json`);
+    check(result?.series===series && result.exactFirstPass && result.revision===revision,'Missing completed Stage 1B candidate');
+    const {manifest}=await readManifest(data,phase,result.manifestSha256);
+    const tok=join(work,'tokenizer.ethtok'), heldout=join(work,'test.ethdata'), ckpt=join(work,'candidate.ethckpt');
+    await downloadInput({data,manifest,role:'test',tok,path:heldout,bin});
+    await modelHub.download(`${atRound(last)}/global.ethckpt`,ckpt);
+    await verifyLocalFile(ckpt,result.checkpoint);
+    const metrics=info(['eval','--tokenizer',tok,'--checkpoint',ckpt,'--data',heldout]);
+    await summary(`Stage 1B candidate held-out test: ${JSON.stringify(metrics)}`);
+    console.log(`::notice title=Stage 1B held-out base evaluation::${JSON.stringify(metrics)}`);
+    return;
+  }
   const result=await modelHub.json(`${published()}/result.json`);
   check((result?.modelProfile??'dense')===profile,'Published model architecture does not match the requested profile');
   check(result && result.series===series && revision===result.revision && source===result.source && (result.sourcePrefix??'')===sourcePrefix && typeof result.manifestSha256==='string','Published result missing or dataset revision differs from the training plan');

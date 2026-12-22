@@ -27,7 +27,7 @@ Usage: ethiel COMMAND [--key value ...]
   verify-shards --tokenizer FILE --data FILE --dir DIRECTORY [--count 20] [--max-target-gap N]
   init --tokenizer FILE --config FILE --out FILE
   partition-info --tokenizer FILE --checkpoint FILE
-  assemble --tokenizer FILE --base FILE --manifest FILE --phase PHASE --parts N --round N --step N --out FILE
+  assemble --tokenizer FILE --base FILE --manifest FILE --phase PHASE --parts N --round N --step N --out FILE [--owner-steps CSV]
 Partition training: --from BASE --parts N --part N --round N [--recover FILE]
   generate --tokenizer FILE --checkpoint FILE --prompt TEXT [sampling controls]
   chat --tokenizer FILE --checkpoint FILE [--prompt TEXT --system TEXT] [sampling controls]
@@ -276,8 +276,15 @@ int main(int argc,char** argv) {
         } else if(cmd=="assemble") {
             auto manifest=required(f,"manifest"),out=required(f,"out"),path=required(f,"base");
             auto phase=phase_of(required(f,"phase")); U parts=number(required(f,"parts")),round=number(required(f,"round")),step=number(required(f,"step"));
+            std::vector<U> owner_steps;
+            const auto schedule=take(f,"owner_steps");
+            if(!schedule.empty()) {
+                check(schedule.back()!=',',"invalid per-owner step schedule");
+                std::istringstream in(schedule);
+                for(std::string value;std::getline(in,value,',');) owner_steps.push_back(number(value));
+            }
             unused(f); distinct(out,manifest); distinct(out,tok_path); distinct(out,path);
-            auto base=load_checkpoint(path,tok); assemble_partitions(manifest,out,base,tok,phase,parts,round,step);
+            auto base=load_checkpoint(path,tok); assemble_partitions(manifest,out,base,tok,phase,parts,round,step,owner_steps);
         } else if(cmd=="shard-data" || cmd=="verify-shards") {
             auto source=required(f,"data"); U count=number(take(f,"count","20"));
             if(cmd=="shard-data") {
