@@ -359,6 +359,23 @@ async function test() {
     const metrics=info(['eval','--tokenizer',tok,'--checkpoint',ckpt,'--data',heldout]);
     await summary(`Stage 1B candidate held-out test: ${JSON.stringify(metrics)}`);
     console.log(`::notice title=Stage 1B held-out base evaluation::${JSON.stringify(metrics)}`);
+    const archived=join(work,'archived.ethckpt');
+    await downloadRoundBase(1,archived);
+    const continuations=[];
+    for(const prompt of [
+      'Maya left her blue notebook on the bus. When she got to school,',
+      'Plants bend toward a window because',
+      'The rain had stopped, but the path through the woods was still',
+    ]) {
+      const generate=checkpoint=>execFileSync(bin,['generate','--tokenizer',tok,'--checkpoint',checkpoint,'--prompt',prompt,
+        '--max-new','40','--temperature','0.7','--top-k','20','--seed','42'],{encoding:'utf8'}).replace(/\n$/,'');
+      const pair={prompt,stage1:generate(archived),stage1b:generate(ckpt)};
+      continuations.push(pair);
+      const escaped=JSON.stringify(pair).replace(/%/g,'%25').replace(/\r/g,'%0D').replace(/\n/g,'%0A');
+      console.log(`::notice title=Stage 1B raw coherence comparison::${escaped}`);
+    }
+    await summary('Raw Stage 1 versus Stage 1B completions (not a release gate):');
+    for(const pair of continuations) await summary('```json\n'+JSON.stringify(pair)+'\n```');
     return;
   }
   const result=await modelHub.json(`${published()}/result.json`);

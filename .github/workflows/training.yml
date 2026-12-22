@@ -196,7 +196,7 @@ jobs:
           if [[ "$NEXT_ROUND" == 0 ]]; then
             gh workflow run training-test.yml --ref "$REF_NAME" \
               -f series="$SERIES" -f phase="$PHASE" -f dataset_revision="$DATA_REVISION" \
-              -f model_profile="$MODEL_PROFILE" -f input_mode="$ETHIEL_INPUT_MODE" -f dataset="$ETHIEL_DATASET" -f channel="$MODEL_CHANNEL" -f model_revision="$MODEL_REVISION"
+              -f model_profile="$MODEL_PROFILE" -f input_mode="$ETHIEL_INPUT_MODE" -f dataset="$ETHIEL_DATASET" -f channel="$MODEL_CHANNEL" -f model_revision="$MODEL_REVISION" -f source_sha="$SOURCE_SHA"
             exit
           fi
           gh workflow run training.yml --ref "$REF_NAME" \
