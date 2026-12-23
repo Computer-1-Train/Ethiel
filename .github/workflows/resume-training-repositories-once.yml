@@ -1,0 +1,116 @@
+name: Resume the Ethiel-train repository setup once
+on:
+  push:
+    branches: [arena/5c2ab0ca-ethiel]
+    paths: [.github/workflows/resume-training-repositories-once.yml]
+permissions: {}
+concurrency:
+  group: ethiel-train-repository-setup
+  cancel-in-progress: false
+jobs:
+  budget:
+    name: Establish a shared 22-minute setup deadline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      deadline: ${{ steps.clock.outputs.deadline }}
+    steps:
+      - id: clock
+        run: echo "deadline=$(($(date +%s)+1320))" >> "$GITHUB_OUTPUT"
+  create:
+    needs: budget
+    name: Create five empty repositories (batch ${{ matrix.batch }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    strategy:
+      fail-fast: true
+      max-parallel: 1
+      matrix:
+        batch: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - name: Create only this batch with the dedicated account
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          BATCH: ${{ matrix.batch }}
+          DEADLINE: ${{ needs.budget.outputs.deadline }}
+          ERRFILE: ${{ runner.temp }}/repo-api-error
+        run: |
+          [[ -n "$GH_TOKEN" ]] || { echo '::error::Actions secret GH_TOKEN is missing.'; exit 1; }
+          owner=$(gh api user --jq .login)
+          [[ "${owner,,}" == 'ethiel-train' ]] || { echo '::error::Token is not for the expected Ethiel-train account.'; exit 1; }
+          [[ "$DEADLINE" =~ ^[0-9]+$ ]]
+          describe_error() {
+            local diagnostic
+            diagnostic=$(tr '\r\n' '  ' < "$ERRFILE" | sed -E 's@https?://[^[:space:]]+@[url]@g' | cut -c1-420)
+            diagnostic=${diagnostic//'%'/'%25'}
+            printf '::error title=GitHub API stopped repository setup::%s: %s\n' "$name" "$diagnostic"
+          }
+          first=$((BATCH*5+1))
+          last=$((first+4))
+          for (( i=first; i<=last; ++i )); do
+            name="Computer-$i"
+            if (( $(date +%s) + 12 >= DEADLINE )); then
+              echo '::error::Shared setup deadline reached; no new requests will be issued.'
+              exit 1
+            fi
+            created=false
+            if response=$(gh api "repos/Ethiel-train/$name" 2>"$ERRFILE"); then
+              echo "Checking pre-existing $name (no changes applied)."
+            else
+              if ! grep -q 'HTTP 404' "$ERRFILE"; then
+                describe_error
+                exit 1
+              fi
+              if ! response=$(gh api --method POST user/repos -f name="$name" -F private=false -F auto_init=false 2>"$ERRFILE"); then
+                describe_error
+                exit 1
+              fi
+              created=true
+              echo "Created $name without initializing a branch."
+            fi
+            jq -e --arg name "$name" '(.owner.login | ascii_downcase) == "ethiel-train" and
+              .name == $name and .private == false and .visibility == "public" and
+              .fork == false and .archived == false and .disabled == false and (.id|type) == "number"' >/dev/null <<< "$response" || {
+              echo "::error::Unexpected metadata for $name; refusing to modify it."
+              exit 1
+            }
+            if [[ "$created" == true ]]; then sleep 10; fi
+          done
+  verify:
+    name: Verify all 100 repositories from the public API
+    needs: create
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    env:
+      CREATE_RESULT: ${{ needs.create.result }}
+    steps:
+      - name: Check public reachability without any GitHub token
+        shell: bash
+        run: |
+          file="$RUNNER_TEMP/public-repo-pages.jsonl"
+          : > "$file"
+          for page in {1..10}; do
+            result=$(curl --silent --show-error --fail --max-time 15 \
+              -H 'Accept: application/vnd.github+json' \
+              "https://api.github.com/users/Ethiel-train/repos?type=owner&per_page=100&page=$page")
+            jq -e 'type == "array"' >/dev/null <<< "$result"
+            jq -c '.[]' <<< "$result" >> "$file"
+            if [[ $(jq length <<< "$result") -lt 100 ]]; then break; fi
+          done
+          report=$(jq -s '
+            map(select((.owner.login|ascii_downcase)=="ethiel-train" and .private==false and .visibility=="public" and .disabled==false))
+            | INDEX(.name) as $public
+            | [range(1;101) | "Computer-\(.)" | . as $name | {name:$name, id:$public[$name].id, url:$public[$name].html_url}]
+            | {reachable: ([.[]|select(.id!=null)]|length), missing: [.[]|select(.id==null)|.name], repositories:[.[]|select(.id!=null)]}
+          ' "$file")
+          reachable=$(jq -r .reachable <<< "$report")
+          missing=$(jq -c .missing <<< "$report")
+          printf '::notice title=Public repository verification::%s of 100 reachable; creation matrix %s; missing %s\n' "$reachable" "$CREATE_RESULT" "$missing"
+          {
+            printf '## Public verification: %s / 100\n\nCreation matrix: `%s`. Missing: `%s`.\n\n' "$reachable" "$CREATE_RESULT" "$missing"
+            printf '| Repository | GitHub ID |\n|---|---:|\n'
+            jq -r '.repositories[] | "| [\(.name)](\(.url)) | \(.id) |"' <<< "$report"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [[ "$reachable" == '100' && "$CREATE_RESULT" == 'success' ]]
