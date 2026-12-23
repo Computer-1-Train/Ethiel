@@ -1,0 +1,98 @@
+name: Create Computer Repos (Ethiel-train)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Run once at 17:40 UTC on 2026-12-23 (GitHub cron can be delayed a few minutes)
+    - cron: "40 17 23 12 *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: create-computer-repos
+  cancel-in-progress: false
+
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ secrets.GH_TOKEN }}
+      OWNER: Ethiel-train
+      START: "31"
+      END: "100"
+      BATCH: "10"
+      BATCH_SLEEP_SECONDS: "1800" # 30 min cooldown between batches
+      CREATE_DELAY_SECONDS: "8"
+    steps:
+      - name: Verify auth
+        run: |
+          set -euo pipefail
+          echo "Authenticated as:"
+          gh api user --jq '.login'
+          echo "Target owner: $OWNER"
+
+      - name: Create missing Computer repos
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mapfile -t existing < <(gh api --paginate "users/${OWNER}/repos?per_page=100&type=owner" --jq '.[].name' | grep -E '^Computer-[0-9]+$' || true)
+          declare -A have=()
+          for r in "${existing[@]}"; do have["$r"]=1; done
+          echo "Existing Computer-* repos: ${#existing[@]}"
+
+          created=0
+          batch_count=0
+          for n in $(seq "$START" "$END"); do
+            name="Computer-$n"
+            if [[ -n "${have[$name]:-}" ]]; then
+              echo "SKIP $name (already exists)"
+              continue
+            fi
+
+            attempt=0
+            while :; do
+              attempt=$((attempt + 1))
+              if out=$(gh repo create "${OWNER}/${name}" --public 2>&1); then
+                created=$((created + 1))
+                batch_count=$((batch_count + 1))
+                have["$name"]=1
+                echo "$(date -u +%H:%M:%S) CREATED $name (run_created=$created batch=$batch_count)"
+                break
+              fi
+
+              if grep -qi 'already exists' <<< "$out"; then
+                echo "SKIP $name (already exists)"
+                have["$name"]=1
+                break
+              fi
+
+              if grep -qi 'too many repositories' <<< "$out"; then
+                wait=$((attempt * 60))
+                (( wait > 1800 )) && wait=1800
+                echo "$(date -u +%H:%M:%S) THROTTLED on $name attempt=$attempt -> sleeping ${wait}s"
+                sleep "$wait"
+                continue
+              fi
+
+              echo "FAILED $name: $out"
+              exit 1
+            done
+
+            if (( batch_count >= BATCH )); then
+              # Don't sleep after the final repo in range.
+              if (( n < END )); then
+                echo "$(date -u +%H:%M:%S) BATCH LIMIT reached ($batch_count). Sleeping ${BATCH_SLEEP_SECONDS}s before next batch."
+                sleep "$BATCH_SLEEP_SECONDS"
+              fi
+              batch_count=0
+            else
+              sleep "$CREATE_DELAY_SECONDS"
+            fi
+          done
+
+          mapfile -t final_list < <(gh api --paginate "users/${OWNER}/repos?per_page=100&type=owner" --jq '.[].name' | grep -E '^Computer-[0-9]+$' || true)
+          echo "DONE. created_this_run=$created final_count=${#final_list[@]}"
+          printf '%s\n' "${final_list[@]}" | sort -V
