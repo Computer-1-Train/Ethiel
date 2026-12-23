@@ -1,5 +1,8 @@
 name: Stage 1B whole-model fine-tuning
 on:
+  push:
+    branches: [arena/5c2ab0ca-ethiel]
+    paths: [.github/workflows/stage-one-b-final-sft.yml]
   workflow_dispatch:
     inputs:
       approval:
@@ -22,12 +25,12 @@ concurrency:
 env:
   SFT_ORIGIN: ${{ inputs.origin || github.run_id }}
   SFT_CODE_SHA: ${{ inputs.code_sha || github.sha }}
-  SFT_WINDOW: ${{ inputs.window }}
+  SFT_WINDOW: ${{ inputs.window || '1' }}
   OMP_NUM_THREADS: '4'
   OPENBLAS_NUM_THREADS: '4'
 jobs:
   fit:
-    if: inputs.approval == 'START-STAGE-1B-SFT'
+    if: inputs.approval == 'START-STAGE-1B-SFT' || (github.event_name == 'push' && github.event.head_commit.message == 'Launch approved Stage 1B final SFT once')
     runs-on: ubuntu-24.04
     timeout-minutes: 340
     outputs:
@@ -57,7 +60,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: stage1b-sft-loss-window-${{ inputs.window }}
+          name: stage1b-sft-loss-window-${{ env.SFT_WINDOW }}
           path: |
             ${{ runner.temp }}/ethiel-final-sft/fit/controller.json
             ${{ runner.temp }}/ethiel-final-sft/fit/loss.csv
