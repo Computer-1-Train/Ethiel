@@ -23,7 +23,7 @@ jobs:
       START: "31"
       END: "100"
       BATCH: "10"
-      BATCH_SLEEP_SECONDS: "1800" # 30 min cooldown between batches
+      BATCH_SLEEP_SECONDS: "900" # 15 min cooldown between batches
       CREATE_DELAY_SECONDS: "8"
     steps:
       - name: Verify auth
@@ -70,9 +70,8 @@ jobs:
               fi
 
               if grep -qi 'too many repositories' <<< "$out"; then
-                wait=$((attempt * 60))
-                (( wait > 1800 )) && wait=1800
-                echo "$(date -u +%H:%M:%S) THROTTLED on $name attempt=$attempt -> sleeping ${wait}s"
+                wait=${BATCH_SLEEP_SECONDS}
+                echo "$(date -u +%H:%M:%S) THROTTLED on $name attempt=$attempt -> sleeping ${wait}s (15 min)"
                 sleep "$wait"
                 continue
               fi
