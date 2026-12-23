@@ -56,7 +56,7 @@ on:
         type: number
         default: 1
       coherence_approval:
-        description: Enter START-STAGE-1B to authorize the coherence matrix only
+        description: Enter START-STAGE-1B for pretraining or START-STAGE-1B-SFT for whole-model SFT
         type: string
         required: false
       source_sha:
@@ -91,7 +91,22 @@ env:
   OPENBLAS_NUM_THREADS: '4'
 
 jobs:
+  stage1b-final-sft:
+    if: inputs.coherence_approval == 'START-STAGE-1B-SFT' && inputs.phase == 'sft' && startsWith(inputs.series, 'stage1b-final-sft-')
+    uses: ./.github/workflows/stage-one-b-final-sft.yml
+    permissions:
+      contents: read
+      actions: write
+    with:
+      origin: ${{ inputs.window == 1 && format('{0}', github.run_id) || inputs.series }}
+      handoff: ${{ inputs.dataset_revision }}
+      code_sha: ${{ inputs.source_sha || github.sha }}
+      window: ${{ format('{0}', inputs.window) }}
+    secrets:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+
   plan:
+    if: inputs.coherence_approval != 'START-STAGE-1B-SFT'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:

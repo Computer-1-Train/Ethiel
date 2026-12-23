@@ -30,8 +30,8 @@ const bestOK=name=>/^best-step-[1-9]\d{0,3}\.ethckpt$/.test(name??'');
 let phase='verify invocation';
 try {
   check(work && (mode==='fit'||mode==='evaluate'&&scopes.includes(scope)), 'Expected fit WORK or evaluate WORK SCOPE');
-  const revision=env.SFT_HANDOFF??'', code=env.SFT_CODE_SHA;
-  const origin=String(integer(env.SFT_ORIGIN,1,Number.MAX_SAFE_INTEGER,'origin run ID'));
+  const revision=env.SFT_HANDOFF==='initial'?'':env.SFT_HANDOFF??'', code=env.SFT_CODE_SHA;
+  const origin=String(integer(env.SFT_ORIGIN?.replace(/^stage1b-final-sft-/,''),1,Number.MAX_SAFE_INTEGER,'origin run ID'));
   const window=integer(env.SFT_WINDOW,1,24,'training window');
   check(datasetRevision(code) && (mode==='fit' && window===1 ? !revision : datasetRevision(revision)), 'Missing or unexpected pinned handoff');
   const root=`runs/wikipedia-en-moe-stage01b-final-sft/sft/run-${origin}`;
