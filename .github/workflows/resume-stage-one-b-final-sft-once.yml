@@ -1,0 +1,24 @@
+name: Resume approved Stage 1B SFT window 3 once
+on:
+  push:
+    branches: [arena/5c2ab0ca-ethiel]
+    paths: [.github/workflows/resume-stage-one-b-final-sft-once.yml]
+permissions:
+  contents: read
+  actions: write
+jobs:
+  resume:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      REF_NAME: ${{ github.ref_name }}
+    steps:
+      - name: Dispatch the exact saved window-2 optimizer handoff
+        run: |
+          gh workflow run training.yml --ref "$REF_NAME" \
+            -f coherence_approval=START-STAGE-1B-SFT \
+            -f series=stage1b-final-sft-51253101683 -f phase=sft \
+            -f source_sha=838bd4a62881c5c58498787b99549798a1ea4328 \
+            -f window=3 -f dataset_revision=dd265ccc9226b0d6f1ddbff938c1708dae19af10
