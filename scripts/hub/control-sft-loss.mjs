@@ -2,6 +2,7 @@
 import {execFileSync} from 'node:child_process';
 import {mkdir, readFile, realpath, rename, rm, writeFile} from 'node:fs/promises';
 import {join,relative} from 'node:path';
+import {performance} from 'node:perf_hooks';
 import {check,datasetInfo,fileFacts,integer,verifyLocalFile} from './dataset-metadata.mjs';
 
 const [dataArg,baseArg,configArg,runArg]=process.argv.slice(2);
@@ -28,6 +29,8 @@ try {
   const interval=integer(process.env.SFT_EVAL_EVERY??100,1,100000,'SFT_EVAL_EVERY');
   const patience=integer(process.env.SFT_PATIENCE??3,1,100,'SFT_PATIENCE');
   const seconds=integer(process.env.SFT_CHUNK_SECONDS??0,0,17100,'SFT_CHUNK_SECONDS');
+  const budget=integer(process.env.SFT_WINDOW_SECONDS??0,0,17100,'SFT_WINDOW_SECONDS');
+  const started=performance.now();
   const maxChecks=integer(process.env.SFT_MAX_CHECKS??0,0,100000,'SFT_MAX_CHECKS');
   const minDelta=Number(process.env.SFT_MIN_DELTA??0.01);
   check(minDelta>0 && Number.isFinite(minDelta),'SFT_MIN_DELTA must be finite and positive');
@@ -79,13 +82,16 @@ try {
   await chart();
   let checks=0;
   while(!s.stopReason && s.step<ceiling) {
+    const remaining=budget?Math.floor(budget-(performance.now()-started)/1000):0;
+    if(budget && remaining<60) {console.log(`Window ended at step ${s.step}; checkpoint retained.`); break;}
+    const slice=budget?Math.min(seconds||remaining,remaining):seconds;
     const goal=Math.min(ceiling,(Math.floor(s.step/interval)+1)*interval);
     const next=s.latest==='optimizer-0.ethckpt'?'optimizer-1.ethckpt':'optimizer-0.ethckpt';
     const dest=join(dir,next);
     await rm(dest,{force:true});
     const args=s.step?['resume','--from',join(dir,s.latest)]:['finetune','--from',base,'--config',config];
     const log=run([...args,...t,'--data',train,'--out',dest,'--until',String(goal),'--save-every','0',
-      '--log-every','1','--seconds',String(seconds)]);
+      '--log-every','1','--seconds',String(slice)]);
     const rows=log.split('\n').filter(l=>l.startsWith('train step=')).map(fields);
     check(rows.length>0 && rows.length<=goal-s.step,'No valid training progress');
     for(const [i,r] of rows.entries()) {
