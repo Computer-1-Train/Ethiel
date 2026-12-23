@@ -1,0 +1,27 @@
+name: Archive Ethiel-351M-77M on Hugging Face
+on:
+  push:
+    branches: [arena/5c2ab0ca-ethiel]
+    paths: [.github/workflows/archive-stage-one-b-sft-once.yml]
+permissions:
+  contents: read
+concurrency:
+  group: archive-ethiel-351m-77m
+  cancel-in-progress: false
+jobs:
+  archive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Copy the pinned experimental weights and verify the archive
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          npm ci --ignore-scripts --prefix scripts/hub
+          node scripts/hub/archive-stage-one-b-sft.mjs
