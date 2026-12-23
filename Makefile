@@ -28,3 +28,6 @@ smoke: build/ethiel
 	bash tests/smoke.sh
 clean:
 	rm -rf build
+build/diagnose-sft: tests/diagnose-sft.cpp $(COMMON) $(HEADERS)
+	mkdir -p build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(EXTRA) -Isrc tests/diagnose-sft.cpp $(COMMON) $(LDLIBS) -o $@
