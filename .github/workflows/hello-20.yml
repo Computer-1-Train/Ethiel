@@ -12,5 +12,7 @@ jobs:
       matrix:
         index: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     steps:
-      - name: Say hello world
-        run: echo "hello world"
+      - name: Say hello world and hold 5 minutes
+        run: |
+          echo "hello world"
+          sleep 300
