@@ -1,4 +1,4 @@
-# Manual installer template. This file is inert outside .github/workflows/.
+# Operator-run installer. Nothing is installed on push or merge.
 name: Install Hello World workflows in Ethiel-train workers
 on:
   workflow_dispatch:
