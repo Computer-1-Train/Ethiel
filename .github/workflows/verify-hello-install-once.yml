@@ -1,0 +1,38 @@
+name: Verify Hello World installer without external writes
+on:
+  push:
+    branches: [arena/3ae032a1-ethiel]
+    paths: [.github/workflows/verify-hello-install-once.yml]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test install, verification, and safe rerun against fake remotes
+        run: bash tests/hello-installer.sh
+      - name: Verify the live account and target inventory without Git writes
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          APPLY: 'false'
+          CONFIRMATION: ''
+          GIT_TERMINAL_PROMPT: '0'
+        shell: bash
+        run: |
+          python3 - "$RUNNER_TEMP/verify-hello.sh" <<'PY'
+          from pathlib import Path
+          import sys
+          text = Path('.github/workflows/install-hello-workflows.yml').read_text()
+          body = text.split('        run: |\n', 1)[1]
+          script = '\n'.join(line[10:] for line in body.splitlines()) + '\n'
+          start = script.index('  if [[ "$APPLY" != true ]]; then')
+          end = script.index('\ndone\n', start)
+          script = script[:start] + '''  record 'Empty; ready to install'; (( ready+=1 ))''' + script[end:]
+          assert 'push "$url"' not in script
+          Path(sys.argv[1]).write_text(script)
+          PY
+          bash -e -o pipefail "$RUNNER_TEMP/verify-hello.sh"
