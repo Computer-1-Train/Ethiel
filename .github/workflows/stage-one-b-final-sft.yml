@@ -1,0 +1,120 @@
+name: Stage 1B whole-model fine-tuning
+on:
+  workflow_call:
+    inputs:
+      origin:
+        required: true
+        type: string
+      handoff:
+        type: string
+      code_sha:
+        required: true
+        type: string
+      window:
+        required: true
+        type: string
+    secrets:
+      HF_TOKEN:
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: ethiel-stage1b-sft-${{ inputs.origin || github.run_id }}
+  cancel-in-progress: false
+env:
+  SFT_ORIGIN: ${{ inputs.origin || github.run_id }}
+  SFT_CODE_SHA: ${{ inputs.code_sha || github.sha }}
+  SFT_WINDOW: ${{ inputs.window || '1' }}
+  OMP_NUM_THREADS: '4'
+  OPENBLAS_NUM_THREADS: '4'
+jobs:
+  fit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    outputs:
+      revision: ${{ steps.fit.outputs.revision }}
+      finished: ${{ steps.fit.outputs.finished }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SFT_CODE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build CPU training runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libopenblas-dev
+          make -j4 BLAS=1
+          npm ci --ignore-scripts --prefix scripts/hub
+      - name: Train the whole Stage 1B model and save the verified handoff
+        id: fit
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          SFT_HANDOFF: ${{ inputs.handoff }}
+        run: node scripts/hub/run-stage-one-b-sft.mjs fit "$RUNNER_TEMP/ethiel-final-sft"
+      - name: Save validation curve
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage1b-sft-loss-window-${{ env.SFT_WINDOW }}
+          path: |
+            ${{ runner.temp }}/ethiel-final-sft/fit/controller.json
+            ${{ runner.temp }}/ethiel-final-sft/fit/loss.csv
+            ${{ runner.temp }}/ethiel-final-sft/fit/loss.svg
+          if-no-files-found: warn
+  continue:
+    needs: fit
+    if: needs.fit.outputs.finished == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      NEXT_REF: ${{ github.ref_name }}
+      HANDOFF: ${{ needs.fit.outputs.revision }}
+    steps:
+      - name: Resume from the immutable optimizer checkpoint
+        run: |
+          [[ "$SFT_WINDOW" =~ ^[0-9]+$ && "$SFT_WINDOW" -lt 24 && "$HANDOFF" =~ ^[0-9a-f]{40}$ ]]
+          gh workflow run training.yml --ref "$NEXT_REF" \
+            -f coherence_approval=START-STAGE-1B-SFT -f series="stage1b-final-sft-${SFT_ORIGIN#stage1b-final-sft-}" \
+            -f phase=sft -f source_sha="$SFT_CODE_SHA" -f window="$((SFT_WINDOW+1))" -f dataset_revision="$HANDOFF"
+  validate:
+    needs: fit
+    if: needs.fit.outputs.finished == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: [sft-validation, sft-test, prose-test, answers]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SFT_CODE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build CPU evaluation runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libopenblas-dev
+          make -j4 BLAS=1
+          npm ci --ignore-scripts --prefix scripts/hub
+      - name: Compare the selected checkpoint with untuned Stage 1B
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          SFT_HANDOFF: ${{ needs.fit.outputs.revision }}
+          SFT_SCOPE: ${{ matrix.scope }}
+        run: node scripts/hub/run-stage-one-b-sft.mjs evaluate "$RUNNER_TEMP/ethiel-final-sft" "$SFT_SCOPE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage1b-sft-${{ matrix.scope }}
+          path: ${{ runner.temp }}/ethiel-final-sft/report.json
+          if-no-files-found: error
