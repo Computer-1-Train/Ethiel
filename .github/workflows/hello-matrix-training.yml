@@ -1,0 +1,138 @@
+name: Hello Matrix Training (simple 5-min hold)
+
+on:
+  workflow_dispatch:
+    inputs:
+      series:
+        description: Unique training series name
+        required: true
+        type: string
+        default: hello-training
+      workers:
+        description: Number of parallel workers (1..20)
+        type: number
+        default: 20
+      duration_seconds:
+        description: Hold time per worker (1..300)
+        type: number
+        default: 300
+      rounds:
+        description: Number of parameter-sync style rounds
+        type: number
+        default: 1
+      round:
+        description: Start at 1; auto-incremented on dispatch
+        type: number
+        default: 1
+
+concurrency:
+  group: hello-matrix-training-${{ inputs.series }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_work: ${{ steps.plan.outputs.has_work }}
+    env:
+      WORKERS: ${{ inputs.workers }}
+      ROUND: ${{ inputs.round }}
+      ROUNDS: ${{ inputs.rounds }}
+      SERIES: ${{ inputs.series }}
+    steps:
+      - id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$WORKERS" =~ ^[0-9]+$ ]] || (( WORKERS < 1 || WORKERS > 20 )); then
+            echo "WORKERS must be 1..20" >&2; exit 1
+          fi
+          if ! [[ "$ROUND" =~ ^[0-9]+$ ]] || (( ROUND < 1 || ROUND > ROUNDS )); then
+            echo "ROUND outside 1..ROUNDS" >&2; exit 1
+          fi
+          include='['
+          for ((w=0; w<WORKERS; w++)); do
+            (( w > 0 )) && include+=','
+            include+="{\"worker\":\"$(printf '%02d' "$w")\"}"
+          done
+          include+=']'
+          echo "matrix={\"include\":$include}" >> "$GITHUB_OUTPUT"
+          echo 'has_work=true' >> "$GITHUB_OUTPUT"
+          printf '%s / round %s/%s: %s pending workers.\n' "$SERIES" "$ROUND" "$ROUNDS" "$WORKERS" >> "$GITHUB_STEP_SUMMARY"
+
+  train:
+    name: Hello worker ${{ matrix.worker }}
+    needs: plan
+    if: needs.plan.outputs.has_work == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      DURATION: ${{ inputs.duration_seconds }}
+      SERIES: ${{ inputs.series }}
+      ROUND: ${{ inputs.round }}
+      WORKER_NAME: ${{ matrix.worker }}
+    steps:
+      - name: Say hello and hold the concurrency window
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$DURATION" =~ ^[0-9]+$ ]] || (( DURATION < 1 || DURATION > 300 )); then
+            echo "DURATION must be 1..300 seconds" >&2; exit 1
+          fi
+          printf 'Hello world from worker %s on %s at %s (series=%s round=%s)\n' \
+            "$WORKER_NAME" "$RUNNER_NAME" "$(date -u +%FT%TZ)" "$SERIES" "$ROUND"
+          sleep "$DURATION"
+          printf 'Worker %s finished after %ss.\n' "$WORKER_NAME" "$DURATION"
+
+  consolidate:
+    needs: [plan, train]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.train.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      next_round: ${{ steps.finish.outputs.next_round }}
+    env:
+      ROUND: ${{ inputs.round }}
+      ROUNDS: ${{ inputs.rounds }}
+      WORKERS: ${{ inputs.workers }}
+    steps:
+      - id: finish
+        shell: bash
+        run: |
+          if (( ROUND < ROUNDS )); then
+            echo "next_round=$((ROUND + 1))" >> "$GITHUB_OUTPUT"
+          else
+            echo 'next_round=0' >> "$GITHUB_OUTPUT"
+          fi
+          printf 'All %s workers completed round %s/%s.\n' "$WORKERS" "$ROUND" "$ROUNDS" >> "$GITHUB_STEP_SUMMARY"
+
+  dispatch:
+    needs: consolidate
+    if: needs.consolidate.outputs.next_round != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REF_NAME: ${{ github.ref_name }}
+      SERIES: ${{ inputs.series }}
+      WORKERS: ${{ inputs.workers }}
+      DURATION: ${{ inputs.duration_seconds }}
+      ROUNDS: ${{ inputs.rounds }}
+      NEXT_ROUND: ${{ needs.consolidate.outputs.next_round }}
+    steps:
+      - name: Dispatch next round
+        shell: bash
+        run: |
+          gh workflow run hello-matrix-training.yml --ref "$REF_NAME" \
+            -f series="$SERIES" -f workers="$WORKERS" -f duration_seconds="$DURATION" \
+            -f rounds="$ROUNDS" -f round="$NEXT_ROUND"
